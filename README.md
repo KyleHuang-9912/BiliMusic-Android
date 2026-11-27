@@ -19,12 +19,41 @@
   <a href="#下载">下载安装</a> ·
   <a href="#功能">功能介绍</a> ·
   <a href="https://bilimusic.cn/#changelog">更新日志</a> ·
-  <a href="https://github.com/licpp/BiliMusic-Desktop/issues">问题反馈</a>
+  <a href="https://github.com/KyleHuang-9912/BiliMusic-Android/issues">问题反馈</a>
 </p>
+
+> **来源声明（Fork 说明）**
+>
+> 本仓库是 [**licpp/BiliMusic-Desktop**](https://github.com/licpp/BiliMusic-Desktop) 的 **Android 端二次开发分支**，非官方版本，与原作者无隶属或合作关系。
+>
+> 原始代码、界面、文档与版权归原作者及贡献者所有；本项目沿用其 [MIT 许可](LICENSE)，并保留原始版权声明。
+>
+> 官方仓库：<https://github.com/licpp/BiliMusic-Desktop> · 官网：<https://bilimusic.cn>
+>
+> 本仓库构建的安装包使用**本地密钥签名**，不能覆盖安装官方版本，也不属于官方发布渠道。
+
+## 本仓库相对原项目的修改
+
+以下改动**仅在 Android 端生效**，桌面、iOS、鸿蒙分支的界面与行为保持原样：
+
+| 范围 | 改动 |
+| --- | --- |
+| 导航 | 底栏由五项收敛为「主页 / 我的」两项并对称排列；主页改用房子图标；移除图标式搜索快捷入口；「此刻」更名为「我的」 |
+| 首屏 | 原「此刻」与「我的」合并为一页：账号卡、最近播放、下载、歌单同页；设置移至右上角齿轮后的子页；删除 Now playing 板块 |
+| 列表页 | 最近播放、下载、歌单页删除标题块，改为紧凑统计行「N 首歌曲、M 首已下载」 |
+| 下载 | 拆分为「正在下载 / 已下载」两组；新增全部开始 / 全部暂停 / 全部取消；完成后自动转移；「全部暂停」等待原生队列能力 |
+| 已下载标记 | 新增下载索引，在歌单、收藏与底部播放条显示「已下载」 |
+| 搜索 | 进入主页不再自动唤起输入法；搜索页保留上次访问状态，主动返回才清空 |
+| 开发预览 | `npm run dev` 支持 `?platform=android` 预览安卓形态、`?demo=1` 注入只读预览数据（生产构建不生效） |
+| 未改动 | Rust 后端、SQLite 与同步协议、Android/iOS/鸿蒙原生播放器、桌面端与大屏版界面 |
+
+原项目的 Issue、PR、Release 与官网仍由原项目维护；**本仓库的问题与建议请提交到[本仓库 Issues](https://github.com/KyleHuang-9912/BiliMusic-Android/issues)**。声明原文见 [NOTICE.md](NOTICE.md)。
 
 ![BiliMusic 桌面端界面](docs/screenshots/bilimusic-desktop.png)
 
 ## 下载
+
+> 以下下载入口、版本号与更新日志都属于**原项目**（licpp/BiliMusic-Desktop），不是本仓库的发布渠道。本仓库只提供自行构建、本地签名的 Android APK，详见上方「来源声明」与 [NOTICE.md](NOTICE.md)。
 
 [**官网下载**](https://bilimusic.cn/#download) · [**GitHub Releases**](https://github.com/licpp/BiliMusic-Desktop/releases) · [**Gitee 国内镜像**](https://gitee.com/yoaker/BiliMusic-Desktop/releases)
 
@@ -75,10 +104,12 @@ npm ci
 npm run tauri dev
 ```
 
-各平台环境、构建和测试步骤见 [开发指南](docs/DEVELOPMENT.md)。欢迎提交 [Issue](https://github.com/licpp/BiliMusic-Desktop/issues) 与 [Pull Request](https://github.com/licpp/BiliMusic-Desktop/pulls)。
+各平台环境、构建和测试步骤见 [开发指南](docs/DEVELOPMENT.md)。欢迎提交 [Issue](https://github.com/KyleHuang-9912/BiliMusic-Android/issues) 与 [Pull Request](https://github.com/KyleHuang-9912/BiliMusic-Android/pulls)；上游项目的贡献入口见 <https://github.com/licpp/BiliMusic-Desktop>。
 
 ## 开源许可
 
 采用 [MIT License](LICENSE)。第三方代码与依赖见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
-BiliMusic 是独立开源项目，与哔哩哔哩无隶属关系。[使用声明](DISCLAIMER.md) · [代码来源说明](CLEAN_ROOM.md)
+BiliMusic 是独立开源项目，与哔哩哔哩无隶属关系。[使用声明](DISCLAIMER.md) · [代码来源说明](CLEAN_ROOM.md) · [来源与修改声明](NOTICE.md)
+
+本项目是 [licpp/BiliMusic-Desktop](https://github.com/licpp/BiliMusic-Desktop) 的 Android 二次开发分支，非官方版本；原始版权归原作者所有，遵循 MIT 许可。
