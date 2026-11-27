@@ -11,6 +11,7 @@ import { afterListMotion } from '../shared/navigationListMotion'
 import { useListDataDuringNavigation, useListReveal } from '../shared/useListMotion'
 import { useListRows } from '../shared/useListRows'
 import { captureStagePreview, mountStagePreview } from './stageBackPreview'
+import { HOME_ROUTE, PROFILE_ROUTE, navLabel, navigation } from './navigation'
 import { focusSearch } from '../shared/focusSearch'
 import { offlineUnavailable, useOfflinePlayback } from '../features/player/offlinePlayback'
 import { useUpdateStore } from '../services/updates'
@@ -34,6 +35,11 @@ import { SleepTimer } from '../features/player/SleepTimer'
 import { PlaybackModeButton } from '../features/player/PlaybackModeButton'
 import { PlaylistsView } from '../features/library/PlaylistsView'
 import { MyView } from '../features/settings/MyView'
+import { PersonalView } from '../features/settings/PersonalView'
+import { SettingsView } from '../features/settings/SettingsView'
+import { DownloadsView } from '../features/downloads/DownloadsView'
+import { DownloadedMark } from '../features/downloads/DownloadedMark'
+import { useDownloadedTrackIds } from '../features/downloads/downloadIndex'
 import { hydrateVisibleTracks } from '../features/sync/librarySync'
 import { LyricsBackdrop } from '../features/lyrics/LyricsBackdrop'
 import { setImmersiveWindow } from '../services/immersiveWindow'
@@ -42,7 +48,6 @@ import { useVisibilityRules } from '../services/contentVisibility'
 import { currentDisplayVersion } from '../shared/version'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
-  UserRound,
   X,
   ArrowLeft,
   ArrowDownUp,
@@ -51,8 +56,6 @@ import {
   ChevronRight,
   Download,
   Heart,
-  Home,
-  Library,
   ListFilter,
   ListMusic,
   ListPlus,
@@ -62,6 +65,7 @@ import {
   Play,
   Plus,
   Search,
+  Settings as SettingsIcon,
   SkipBack,
   SkipForward,
   Sparkles,
@@ -94,7 +98,7 @@ import { RangeControl } from '../shared/RangeControl'
 import { useThemeStore } from '../services/theme'
 import { PlaylistButton, TrackMenuButton, TrackActionsHost } from '../features/library/TrackActions'
 import { showTrackMenu } from '../features/library/trackActionStore'
-import { isMobile } from '../services/platform'
+import { isAndroid, isMobile } from '../services/platform'
 import { PlayerProgress } from '../features/player/PlayerProgress'
 import { usePlaybackChapters } from '../features/chapters/usePlaybackChapters'
 import { ChapterTrigger } from '../features/chapters/ChapterTrigger'
@@ -104,13 +108,8 @@ import { MiniPlayer } from '../features/player/MiniPlayer'
 import { getMiniPlayerMode, miniPlayerSupported, setMiniPlayerMode } from '../services/immersiveWindow'
 import { PictureInPicture2 } from 'lucide-react'
 
-const navigation = [
-  { label: '此刻', icon: Home },
-  { label: '搜索', icon: Search },
-  { label: '音乐库', icon: Library },
-  { label: '收藏库', icon: ListMusic },
-  { label: '我的', icon: UserRound },
-]
+type AndroidSubPage = 'settings' | 'recent' | 'downloads' | null
+const androidSubTitles: Record<Exclude<AndroidSubPage, null>, string> = { settings: '设置', recent: '最近播放', downloads: '下载' }
 
 function RetainedStagePage({ active, className = '', swipe, children }: {
   active: boolean
@@ -140,6 +139,9 @@ export function App() {
   const [selectedCollection,setSelectedCollection]=useState<Collection|null>(null)
   const [collectionResume,setCollectionResume]=useState<CollectionResumeRequest>()
   const [collectionSearch,setCollectionSearch]=useState('')
+  // Android keeps its library entries as sub pages of the profile route.
+  const [androidSub, setAndroidSub] = useState<AndroidSubPage>(null)
+  const androidSubReturn = useRef<{ scroll: number } | undefined>(undefined)
 
   const [hubSection,setHubSection]=useState<'playlists'|'collections'|'creators'>('playlists')
   const contentScroll=useRef<HTMLDivElement>(null)
@@ -191,11 +193,11 @@ export function App() {
     scrollCollection(origin?.scroll ?? 0)
   }
   useEffect(() => {
-    const clear = () => { resetCollection(); setActiveNav('此刻'); setImportOpen(false); setRematchPlaylist(undefined); setSleepTimerOpen(false); setLyricsOpen(false); libraryReturn.current = null; searchReturn.current = undefined }
+    const clear = () => { resetCollection(); setActiveNav(HOME_ROUTE); setImportOpen(false); setRematchPlaylist(undefined); setSleepTimerOpen(false); setLyricsOpen(false); libraryReturn.current = null; searchReturn.current = undefined; setAndroidSub(null); androidSubReturn.current = undefined }
     window.addEventListener('bilimusic-account-changing', clear)
     return () => window.removeEventListener('bilimusic-account-changing', clear)
   }, [])
-  const [activeNav, setActiveNav] = useState('此刻')
+  const [activeNav, setActiveNav] = useState(HOME_ROUTE)
   const [libraryTab, setLibraryTab] = useState<'saved' | 'recent' | 'downloads'>('saved')
   const [query, setQuery] = useState('')
   const [submittedQuery, setSubmittedQuery] = useState('')
@@ -272,6 +274,7 @@ export function App() {
   const clearHistory = useMutation({ mutationFn: clearSearchHistory, onSuccess: () => queryClient.setQueryData(accountQueryKey('search-history'), []) })
   const playlists = useQuery({ queryKey: accountQueryKey('playlists'), queryFn: listPlaylists })
   const offline = useOfflinePlayback()
+  const downloaded = useDownloadedTrackIds()
   const homeTracks = useQuery({ queryKey: accountQueryKey('home-recent'), queryFn: listRecentTracks })
   useEffect(() => afterListMotion(() => {
     void hydrateVisibleTracks(homeTracks.data, queryClient).catch(() => undefined)
@@ -285,7 +288,7 @@ export function App() {
   const activeCreatorFolder=activeNav.startsWith('creator-folder:')?activeNav.slice('creator-folder:'.length):undefined
   const libraryDetail = activeNav.startsWith('playlist:') || activeFolder !== undefined || activeCreatorFolder!==undefined
   const searchActive = activeNav === '搜索' && !selectedCollection
-  const homeActive = !selectedCollection && (activeNav === '此刻' || compact && activeNav === '收藏库')
+  const homeActive = !selectedCollection && !androidSub && (activeNav === '此刻' || compact && activeNav === '收藏库')
   const hubActive = !selectedCollection && !compact && activeNav === '收藏库'
   const musicActive = !selectedCollection && activeNav === '音乐库'
   const creatorsActive = !selectedCollection && activeNav === '关注'
@@ -298,16 +301,16 @@ export function App() {
   const recentHomeTable = useRef<HTMLDivElement>(null)
   const recentHomeRows = useListRows(recentHomeTracks || [], 'home-recent', { active: recentHomeActive })
   useListReveal(recentHomeTable, loadingRecentHome, Boolean(recentHomeTracks?.length), recentHomeActive)
-  const pageKey = selectedCollection ? `collection:${selectedCollection.bvid}` : searchActive ? `search:${submittedQuery}` : activeNav
-  const pageDepth = Number(libraryDetail) + Number(activeNav === '搜索' && Boolean(submittedQuery)) + (selectedCollection ? collectionHistory.current.length : 0)
+  const pageKey = androidSub ? `android-sub:${androidSub}` : selectedCollection ? `collection:${selectedCollection.bvid}` : searchActive ? `search:${submittedQuery}` : activeNav
+  const pageDepth = Number(Boolean(androidSub)) + Number(libraryDetail) + Number(activeNav === '搜索' && Boolean(submittedQuery)) + (selectedCollection ? collectionHistory.current.length : 0)
   const backPreview = selectedCollection ? collectionHistory.current.at(-1)?.preview :
     libraryDetail ? libraryReturn.current?.preview : searchActive && submittedQuery ? searchReturn.current : undefined
   useLayoutEffect(() => {
     if (previewHost.current) mountStagePreview(previewHost.current, backPreview)
   }, [backPreview])
   usePageMotion(isMobile ? stageFrame : searchActive ? searchScroll : contentScroll, pageKey, pageDepth, isMobile, undefined, pageDepth > 0)
-  const navIsActive = (label: string) => activeNav === label || (libraryDetail && label === (compact ? '此刻' : '收藏库'))
-  useEffect(resetCollection, [activeNav])
+  const navIsActive = (id: string) => activeNav === id || (libraryDetail && id === (compact ? '此刻' : '收藏库'))
+  useEffect(() => { resetCollection(); setAndroidSub(null); androidSubReturn.current = undefined }, [activeNav])
 
   const openLibraryPage = (nav: string) => {
     resetCollection()
@@ -324,6 +327,26 @@ export function App() {
     const origin = libraryReturn.current
     libraryReturn.current = null
     setActiveNav(origin?.nav || (compact ? '此刻' : '收藏库'))
+  }
+  const openAndroidSub = (sub: Exclude<AndroidSubPage, null>) => {
+    androidSubReturn.current = { scroll: activeStageScroll()?.scrollTop || 0 }
+    setAndroidSub(sub)
+    scrollCollection(0)
+  }
+  const closeAndroidSub = () => {
+    const origin = androidSubReturn.current
+    androidSubReturn.current = undefined
+    setAndroidSub(null)
+    scrollCollection(origin?.scroll ?? 0)
+  }
+  const openNav = (id: string) => {
+    libraryReturn.current = null
+    androidSubReturn.current = undefined
+    setAndroidSub(null)
+    if (id === '搜索') { openSearchInput(); return }
+    setActiveNav(id)
+    if (id === PROFILE_ROUTE && syncAttention) revealSync()
+    resetCollection(); setLyricsOpen(false)
   }
   const openPlaylist = (id: string) => openLibraryPage(`playlist:${id}`)
   const openFolder = (id: string) => openLibraryPage(`collections:${id}`)
@@ -433,7 +456,7 @@ export function App() {
   }
 
   const openSearch = (value?: string, keepInputFocus = false) => {
-    resetCollection(); setActiveNav('搜索'); setLyricsOpen(false)
+    resetCollection(); setAndroidSub(null); setActiveNav('搜索'); setLyricsOpen(false)
     if (value !== undefined) {
       if (!value.trim()) searchReturn.current = undefined
       else if (searchActive && !submittedQuery) searchReturn.current = stagePreview()
@@ -441,6 +464,8 @@ export function App() {
     }
   }
   const openSearchInput = () => {
+    // Android reaches search from the bottom bar; only an explicit tap may raise the IME.
+    if (isAndroid) { openSearch(); return }
     // iOS only shows the keyboard when focus happens within the original tap.
     focusSearch(() => openSearch(), searchInput)
   }
@@ -555,12 +580,13 @@ export function App() {
       if (searchFocused) { event.preventDefault(); searchInput.current?.blur(); setSearchFocused(false); return }
       if(selectedCollection){event.preventDefault();closeCollection();return}
       if (libraryDetail) { event.preventDefault(); closeLibraryPage(); return }
+      if (androidSub) { event.preventDefault(); closeAndroidSub(); return }
       if (activeNav === '搜索' && submittedQuery) { event.preventDefault(); openSearch(''); return }
-      if (activeNav !== '此刻') { event.preventDefault(); setActiveNav('此刻') }
+      if (activeNav !== HOME_ROUTE) { event.preventDefault(); setActiveNav(HOME_ROUTE) }
     }
     window.addEventListener('bilimusic-back', back)
     return () => window.removeEventListener('bilimusic-back', back)
-  }, [lyricsOpen, importOpen, searchFocused, libraryDetail, selectedCollection, submittedQuery, activeNav, miniMode])
+  }, [lyricsOpen, importOpen, searchFocused, libraryDetail, selectedCollection, submittedQuery, activeNav, miniMode, androidSub])
 
   const browseInert = lyricsPresent
   const wideTabletDock = tabletPlayer && !compactPlayer
@@ -576,7 +602,7 @@ export function App() {
         if (lyricsOpen) setLyricsOpen(false)
         else showLyrics(event.currentTarget, !compactPlayer || event.detail === 0)
       }} disabled={!current} aria-expanded={lyricsOpen} aria-label={lyricsOpen ? (duplicatePreview ? '返回查重' : '收起歌词') : '打开歌词'}>
-        {!(wideTabletDock && showCollapse) && <><Artwork src={current?.coverUrl} className="dock-cover" adaptAspect /><span className="dock-track-copy"><strong>{current?.title || '尚未播放'}</strong><small>{current ? trackSubtitle(current) : '从音乐库选择歌曲'}</small></span></>}
+        {!(wideTabletDock && showCollapse) && <><Artwork src={current?.coverUrl} className="dock-cover" adaptAspect /><span className="dock-track-copy"><strong>{current?.title || '尚未播放'}</strong><small>{current ? <>{downloaded.has(current.id) && <DownloadedMark/>}{trackSubtitle(current)}</> : '从音乐库选择歌曲'}</small></span></>}
         <span className="dock-lyrics-collapse" aria-hidden="true"><ChevronDown size={16} /><span>{duplicatePreview ? '返回查重' : '收起歌词'}</span></span>
       </button>
       <button className={current?.liked ? 'dock-heart liked' : 'dock-heart'} disabled={!current} aria-busy={favoritePending}
@@ -621,20 +647,20 @@ export function App() {
     <><div hidden={miniMode} className={`app-shell ${queueOpen ? 'queue-visible' : ''} ${desktopLyrics ? 'desktop-lyrics-present' : immersivePresent && !compactPlayer ? 'lyrics-immersive frame-browser' : ''}`}>
       {isMobile && immersivePresent && !compactPlayer && <LyricsBackdrop cover={current?.coverUrl} className="immersive-backdrop" open={lyricsOpen} />}
       <aside inert={browseInert || queueSheet && queueOpen} className="rail" aria-label="主导航">
-        <button className="brand-mark" aria-label="BiliMusic 首页" onClick={() => { resetCollection(); setActiveNav('此刻') }}>
+        <button className="brand-mark" aria-label="BiliMusic 首页" onClick={() => { resetCollection(); setAndroidSub(null); setActiveNav(HOME_ROUTE) }}>
           <Waves size={23} strokeWidth={2.5} />
         </button>
         <nav className="rail-nav">
-          {navigation.filter(item=>!compact||(item.label!=='收藏库' && item.label!=='关注')).map(({ label, icon: Icon }) => (
+          {navigation.filter(item=>!compact||(item.id!=='收藏库' && item.id!=='关注')).map(({ id, label, icon: Icon }) => (
             <button
-              className={navIsActive(label) ? 'rail-button active' : 'rail-button'}
-              key={label}
-              onClick={() => { libraryReturn.current = null; if (label === '搜索') { openSearchInput(); return }; setActiveNav(label); if (label === '我的' && syncAttention) revealSync(); resetCollection(); setLyricsOpen(false) }}
+              className={navIsActive(id) ? 'rail-button active' : 'rail-button'}
+              key={id}
+              onClick={() => openNav(id)}
               title={label}
-              aria-label={label === '我的' ? `我的${syncAttention ? `，${syncAttention}` : updateAvailable ? '，有新版本' : ''}` : label}
-              aria-current={navIsActive(label) ? 'page' : undefined}
+              aria-label={id === PROFILE_ROUTE ? `我的${syncAttention ? `，${syncAttention}` : updateAvailable ? '，有新版本' : ''}` : label}
+              aria-current={navIsActive(id) ? 'page' : undefined}
             >
-              <Icon size={20} />{label === '我的' && syncAttention && <span className="sync-nav-warning" aria-hidden="true">!</span>}{label === '我的' && updateAvailable && !syncAttention && <span className="update-nav-dot" aria-hidden="true"/>}<span className="mobile-nav-label">{label}</span>
+              <Icon size={20} />{id === PROFILE_ROUTE && syncAttention && <span className="sync-nav-warning" aria-hidden="true">!</span>}{id === PROFILE_ROUTE && updateAvailable && !syncAttention && <span className="update-nav-dot" aria-hidden="true"/>}<span className="mobile-nav-label">{label}</span>
             </button>
           ))}
         </nav>
@@ -676,18 +702,20 @@ export function App() {
         <div ref={stageFrame} className="stage-route-frame" data-edge-track>
         <form className={`topbar ${searchActive ? 'searching' : ''}${selectedCollection ? ' scoped-content-search' : ''}`} onSubmit={submitSearch}>
           <div className="mobile-page-heading">
-            {(libraryDetail || selectedCollection) && <button type="button" aria-label="返回上一页" onClick={selectedCollection ? closeCollection : closeLibraryPage}><ArrowLeft size={18}/></button>}
-            <strong>{selectedCollection ? selectedCollection.bvid.startsWith('up:') ? 'UP 主详情' : '合集详情' : activePlaylist?.name || (activeCreatorFolder!==undefined?'关注文件夹':activeFolder !== undefined ? '收藏夹' : activeNav)}</strong>
+            {(libraryDetail || selectedCollection || androidSub) && <button type="button" aria-label="返回上一页" onClick={selectedCollection ? closeCollection : libraryDetail ? closeLibraryPage : closeAndroidSub}><ArrowLeft size={18}/></button>}
+            <strong>{selectedCollection ? selectedCollection.bvid.startsWith('up:') ? 'UP 主详情' : '合集详情' : activePlaylist?.name || (activeCreatorFolder!==undefined?'关注文件夹':activeFolder !== undefined ? '收藏夹' : androidSub ? androidSubTitles[androidSub] : navLabel(activeNav))}</strong>
           </div>
-          <div className="history-buttons"><button type="button" disabled={!selectedCollection && !libraryDetail && !(activeNav === '搜索' && submittedQuery) && activeNav === '此刻'} aria-label={libraryDetail || selectedCollection || (activeNav === '搜索' && submittedQuery) ? '返回上一页' : '返回主页'}
-            onClick={selectedCollection ? closeCollection : libraryDetail ? closeLibraryPage : activeNav === '搜索' && submittedQuery ? () => openSearch('') : () => setActiveNav('此刻')}><ArrowLeft size={18}/></button></div>
+          <div className="history-buttons"><button type="button" disabled={!selectedCollection && !libraryDetail && !androidSub && !(activeNav === '搜索' && submittedQuery) && activeNav === HOME_ROUTE} aria-label={libraryDetail || selectedCollection || (activeNav === '搜索' && submittedQuery) ? '返回上一页' : '返回主页'}
+            onClick={selectedCollection ? closeCollection : libraryDetail ? closeLibraryPage : activeNav === '搜索' && submittedQuery ? () => openSearch('') : () => setActiveNav(HOME_ROUTE)}><ArrowLeft size={18}/></button></div>
           {selectedCollection ? <ScopedSearchField className="collection-topbar-search" creator={selectedCollection.bvid.startsWith('up:')} value={collectionSearch} onChange={setCollectionSearch}/> : <>
           <SearchField inputRef={searchInput} value={query} focused={searchFocused} history={searchHistory.data || []}
             onFocus={() => { setSearchFocused(true); resetCollection(); setActiveNav('搜索') }} onBlur={() => setSearchFocused(false)}
             onChange={value => { setQuery(value); if (!value.trim()) setSubmittedQuery('') }}
             onSearch={runSearch} onClear={() => openSearch('', true)} onClearHistory={() => clearHistory.mutate()} /></>}
 
-          {!selectedCollection && <button className="mobile-search-entry" type="button" aria-label="搜索歌曲" onClick={openSearchInput}><Search size={20} /></button>}
+          {!selectedCollection && (isAndroid
+            ? activeNav === PROFILE_ROUTE && !androidSub && <button className="mobile-search-entry" type="button" aria-label="设置" onClick={() => openAndroidSub('settings')}><SettingsIcon size={20} /></button>
+            : <button className="mobile-search-entry" type="button" aria-label="搜索歌曲" onClick={openSearchInput}><Search size={20} /></button>)}
           <div className="topbar-actions">{miniPlayerSupported&&<button type="button" aria-label="迷你播放器" title="迷你播放器 · 置顶悬浮" disabled={miniBusy||!windowReady} onClick={()=>void changeMiniMode(true)}><PictureInPicture2 size={19}/></button>}<button type="button" className="theme-toggle" aria-label={theme === 'dark' ? '切换浅色主题' : '切换深色主题'} title={theme === 'dark' ? '切换浅色主题' : '切换深色主题'} onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}>{theme === 'dark' ? <Sun size={19} /> : <Moon size={19} />}</button><AccountControl /></div>
         </form>
 
@@ -703,13 +731,14 @@ export function App() {
           {activeCreatorFolder!==undefined ? <CreatorsView key={activeCreatorFolder} followed folderId={activeCreatorFolder} onOpen={openCollection} onOpenFolder={openCreatorFolder} onFolderRemoved={closeLibraryPage}/> : activeFolder !== undefined ? <CollectionsView key={activeFolder} folderId={activeFolder} onOpenFolder={openFolder}
             onOpenLinked={openPlaylist} onLinkedRemoved={playlistRemoved} onSelect={openCollection} onFolderRemoved={folderRemoved}/> :
           activePlaylist?.biliFolderId ? <LinkedFolderView key={activePlaylist.id} playlist={{ ...activePlaylist, biliFolderId: activePlaylist.biliFolderId }} onUnlink={closeLibraryPage}/> :
-          activePlaylist ? <LibraryView key={activePlaylist.id} playlist={activePlaylist} active={!selectedCollection && detailActive}
+          activePlaylist ? <LibraryView key={activePlaylist.id} playlist={activePlaylist} active={!selectedCollection && detailActive} hideHeader={isAndroid}
             lyricsPresent={lyricsOpen || lyricsPresent} onPreviewLyrics={() => { setDuplicatePreview(true); setLyricsOpen(true) }}
             onPlaylistDeleted={closeLibraryPage} onRematchImported={playlist=>{const job=usePlaylistImport.getState().job;setRematchPlaylist(job?.playlistId===playlist.id&&job.state!=='done'?undefined:playlist);setImportOpen(true)}}/> :
           libraryDetail && <ListSkeleton label="正在读取歌单" />}
           </div>
         </div>
         <RetainedStagePage key={`home:${pageAccount}`} active={homeActive} swipe>
+          {isAndroid ? <PersonalView hub={hub} onOpenRecent={() => openAndroidSub('recent')} onOpenDownloads={() => openAndroidSub('downloads')} /> : <>
           <section className="hero">
             {current?.coverUrl && <div className="hero-ambient" aria-hidden="true"><img src={current.coverUrl.replace(/^(?:http:)?\/\//, 'https://')} alt="" decoding="async" referrerPolicy="no-referrer" /></div>}
             <div className="hero-copy">
@@ -750,6 +779,7 @@ export function App() {
               {recentHomeTracks?.length === 0 && <div className="home-tracks-empty">播放过的歌曲会出现在这里</div>}
             </div>}
           </section></>}
+          </>}
         </RetainedStagePage>
         {!compact && <RetainedStagePage key={`hub:${pageAccount}`} active={hubActive} swipe>{hub}</RetainedStagePage>}
         <RetainedStagePage key={`music:${pageAccount}`} active={musicActive} className={isMobile ? 'library-stage-pager' : undefined}>
@@ -761,6 +791,15 @@ export function App() {
         <div className="stage-scroll" hidden={!settingsActive}>
           {settingsActive && <MyView onOpenDownloads={() => { setLibraryTab('downloads'); setActiveNav('音乐库') }}/>}
         </div>
+        {isAndroid && <RetainedStagePage active={androidSub === 'recent'} className="android-sub-page">
+          <LibraryView recent active={androidSub === 'recent'} hideHeader />
+        </RetainedStagePage>}
+        {isAndroid && <RetainedStagePage active={androidSub === 'downloads'} className="android-sub-page">
+          <DownloadsView active={androidSub === 'downloads'} />
+        </RetainedStagePage>}
+        {isAndroid && <RetainedStagePage active={androidSub === 'settings'} className="android-sub-page">
+          <SettingsView embedded onOpenDownloads={() => openAndroidSub('downloads')} />
+        </RetainedStagePage>}
         </div>
       </main>
 
