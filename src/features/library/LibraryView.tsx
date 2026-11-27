@@ -10,7 +10,7 @@ import { useQuery,useQueryClient } from '@tanstack/react-query'
 import { Heart,Library,ListPlus,Play } from 'lucide-react'
 import { useEffect,useMemo,useRef,useState } from 'react'
 import type { Track } from '../../domain/track'
-import { commandErrorMessage, FAVORITES_PLAYLIST_ID, listLibraryTracks, listPlaylistTracks, listRecentTracks, removeTracksFromPlaylist, reorderPlaylist, toggleStoredFavorite } from '../../services/desktopApi'
+import { commandErrorMessage, FAVORITES_PLAYLIST_ID, inDesktopShell, listLibraryTracks, listPlaylistTracks, listRecentTracks, removeTracksFromPlaylist, reorderPlaylist, toggleStoredFavorite } from '../../services/desktopApi'
 import type { Playlist } from '../../domain/library'
 import { playlistTrackTitle, sortPlaylistTracks, sortTracks } from '../../services/listOrdering'
 import { playlistEntity } from '../../services/listPreferences'
@@ -38,6 +38,9 @@ import { useImportedPlaylist } from './useImportedPlaylist'
 import { ReplacementDialog } from './ReplacementDialog'
 import { PlaylistDuplicateReview, usePlaylistDuplicateNotice } from './PlaylistDuplicates'
 import type { ImportedEntry, ImportedEntriesSnapshot } from '../../domain/importedEntry'
+import { DownloadedMark } from '../downloads/DownloadedMark'
+import { useDownloadedTrackIds } from '../downloads/downloadIndex'
+import { devPreview, previewLibraryTracks } from '../../shared/devPreview'
 
 export type LibraryTab = 'saved' | 'recent' | 'downloads'
 const libraryTabs: TabOption<LibraryTab>[] = [{ id: 'saved', label: '已收藏' }, { id: 'recent', label: '最近播放' }, { id: 'downloads', label: '下载' }]
@@ -49,9 +52,9 @@ export function MusicLibraryView({ tab, onTabChange, fill, active = true }: { ta
   </div>
 }
 
-export function LibraryView({ recent = false, active = true, playlist, onPlaylistDeleted, onRematchImported, onPreviewLyrics, lyricsPresent }: {
+export function LibraryView({ recent = false, active = true, playlist, onPlaylistDeleted, onRematchImported, onPreviewLyrics, lyricsPresent, hideHeader = false }: {
   recent?: boolean; active?: boolean; playlist?: Playlist; onPlaylistDeleted?: () => void
-  onRematchImported?: (playlist: Playlist) => void; onPreviewLyrics?: () => void; lyricsPresent?: boolean
+  onRematchImported?: (playlist: Playlist) => void; onPreviewLyrics?: () => void; lyricsPresent?: boolean; hideHeader?: boolean
 }) {
   const client = useQueryClient()
   const compact = useCompactLayout()
@@ -61,7 +64,9 @@ export function LibraryView({ recent = false, active = true, playlist, onPlaylis
   const enqueue = usePlayerStore((state) => state.enqueue)
   const updatePlayerTrack = usePlayerStore((state) => state.updateTrack)
   const tracks = useQuery({ queryKey: accountQueryKey('library', recent ? 'recent' : 'saved', playlist?.id), queryFn: () => playlist ? listPlaylistTracks(playlist.id) : recent ? listRecentTracks() : listLibraryTracks(false, true) })
-  const trackRows = useListDataDuringNavigation(tracks.data, recent ? 'recent' : playlist?.id)
+  const liveRows = useListDataDuringNavigation(tracks.data, recent ? 'recent' : playlist?.id)
+  const trackRows = devPreview && !inDesktopShell && !liveRows?.length ? previewLibraryTracks : liveRows
+  const downloaded = useDownloadedTrackIds()
   const loadingTracks = tracks.isLoading || Boolean(tracks.data && !trackRows)
   const imported = useImportedPlaylist(playlist)
   const [replacement,setReplacement] = useState<ImportedEntry>()
@@ -146,8 +151,10 @@ export function LibraryView({ recent = false, active = true, playlist, onPlaylis
       setFavoriteError(`收藏失败，已恢复原状态：${commandErrorMessage(cause)}`)
     } finally { setFavoritePending(value => { const copy = new Set(value); copy.delete(track.id); return copy }) }
   }
+  const downloadedCount = visibleTracks.reduce((count, track) => count + (downloaded.has(track.id) ? 1 : 0), 0)
   return <section className={`library-view${playlist ? '' : ' library-tab-content'}`}>
-    <header><div><span className="eyebrow">YOUR COLLECTION</span><h2>{playlist?.name || (recent ? '最近播放' : '已收藏')}</h2><p>{playlist ? `${playlist.trackCount} 首歌曲 · ${playlist.isSystem ? '默认歌单，点击红心即可收藏或取消喜欢。' : '本地歌单'}` : recent ? '按最近一次播放整理，播放历史不会自动加入收藏。' : '收藏喜欢的歌曲，或将歌曲加入歌单，统一整理在这里。'}</p></div></header>
+    {!hideHeader && <header><div><span className="eyebrow">YOUR COLLECTION</span><h2>{playlist?.name || (recent ? '最近播放' : '已收藏')}</h2><p>{playlist ? `${playlist.trackCount} 首歌曲 · ${playlist.isSystem ? '默认歌单，点击红心即可收藏或取消喜欢。' : '本地歌单'}` : recent ? '按最近一次播放整理，播放历史不会自动加入收藏。' : '收藏喜欢的歌曲，或将歌曲加入歌单，统一整理在这里。'}</p></div></header>}
+    {hideHeader && <p className="library-summary">{visibleTracks.length} 首歌曲、{downloadedCount} 首已下载</p>}
 
     {selection.selecting ? <BatchTrackActions allowAutoMatch selection={selection} total={visibleTracks.length} onMatched={ids => { void duplicates.review(ids).catch(() => undefined) }} onRemove={playlist ? async selected => {
       await removeTracksFromPlaylist(playlist.id, selected.map(track => track.id))
@@ -184,7 +191,7 @@ export function LibraryView({ recent = false, active = true, playlist, onPlaylis
         <i><Play fill="currentColor" /></i>
         {currentId === track.id && <PlayingMark/>}
       </button>}
-      <div className="library-copy" role={selection.selecting ? undefined : 'button'} aria-current={currentId === track.id ? 'true' : undefined} aria-disabled={!selection.selecting && unavailable || undefined} tabIndex={selection.selecting || unavailable ? undefined : 0} onClick={() => { if (selection.selecting) selection.toggle(track.id); else if (!unavailable) void play(visibleTracks, track.id) }} onKeyDown={event => { if (!unavailable && !selection.selecting && (event.key === 'Enter' || event.key === ' ')) { event.preventDefault(); void play(visibleTracks, track.id) } }}><strong>{playlistTrackTitle(track, entry?.song)}</strong><small>{originalSong ? originalSong.artists.join(' / ') || '歌手未知' : trackSubtitle(track)}{originalSong?.album || track.album ? ` · ${originalSong?.album || track.album}` : ''}</small></div>
+      <div className="library-copy" role={selection.selecting ? undefined : 'button'} aria-current={currentId === track.id ? 'true' : undefined} aria-disabled={!selection.selecting && unavailable || undefined} tabIndex={selection.selecting || unavailable ? undefined : 0} onClick={() => { if (selection.selecting) selection.toggle(track.id); else if (!unavailable) void play(visibleTracks, track.id) }} onKeyDown={event => { if (!unavailable && !selection.selecting && (event.key === 'Enter' || event.key === ' ')) { event.preventDefault(); void play(visibleTracks, track.id) } }}><strong>{playlistTrackTitle(track, entry?.song)}</strong><small>{downloaded.has(track.id) && <DownloadedMark/>}{originalSong ? originalSong.artists.join(' / ') || '歌手未知' : trackSubtitle(track)}{originalSong?.album || track.album ? ` · ${originalSong?.album || track.album}` : ''}</small></div>
       <span className="library-duration">{formatTrackDuration(track.durationSeconds)}</span>
       {!selection.selecting && <div className="library-track-actions">
       <button className={track.liked ? 'icon-action liked' : 'icon-action'} aria-busy={favoritePending.has(track.id)} onClick={() => void toggleFavorite(track)} aria-label={track.liked ? '取消喜欢' : '添加喜欢'}><Heart size={17} fill={track.liked ? 'currentColor' : 'none'} /></button>
