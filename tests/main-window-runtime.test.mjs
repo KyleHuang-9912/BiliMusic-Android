@@ -5,7 +5,6 @@ import { build } from 'esbuild'
 const installers = {
   queryKeys: 'installAccountQueryScope',
   localPlayback: 'installLocalPlayback',
-  updates: 'startUpdateChecks',
   librarySync: 'startCloudSync',
   automaticLyrics: 'startAutomaticLyrics',
   listeningStatistics: 'startListeningStatistics',

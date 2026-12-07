@@ -967,6 +967,66 @@ class BackgroundPlaybackTest {
         assertEquals("playing", service.snapshot().getString("status"))
         assertTrue(requests.isEmpty())
     }
+    @Test fun aSecondTapOnTheSameRoomKeepsTheLivePlayerThatJustStarted() {
+        val liveUrl = "http://127.0.0.1:1234/live/token/42.aac"
+        ShadowMediaPlayer.addMediaInfo(DataSource.toDataSource(liveUrl), ShadowMediaPlayer.MediaInfo(120_000, 0))
+        fun loadLive(position: Double = 0.0) = service.onStartCommand(Intent(service, PlaybackService::class.java)
+            .setAction("load").putExtra("id", "live:42").putExtra("title", "直播").putExtra("artist", "主播")
+            .putExtra("url", liveUrl).putExtra("position", position), 0, 1)
+        loadLive()
+        idle()
+        assertEquals("playing", service.snapshot().getString("status"))
+        val first = player()
+        // The duplicate arrives while the first route is still buffering: replacing
+        // it left the service without a player that ever prepared.
+        loadLive()
+        idle()
+        assertSame(first, player())
+        assertEquals("playing", service.snapshot().getString("status"))
+        assertEquals("live:42", service.snapshot().getString("id"))
+    }
+    @Test fun anExplicitRecoveryReplacesTheLivePlayerEvenRightAfterLoading() {
+        val liveUrl = "http://127.0.0.1:1234/live/token/42.aac"
+        ShadowMediaPlayer.addMediaInfo(DataSource.toDataSource(liveUrl), ShadowMediaPlayer.MediaInfo(120_000, 0))
+        fun loadLive(recovery: Boolean = false) = service.onStartCommand(Intent(service, PlaybackService::class.java)
+            .setAction("load").putExtra("id", "live:42").putExtra("url", liveUrl)
+            .putExtra("nativeRecovery", recovery), 0, 1)
+        loadLive()
+        idle()
+        val first = player()
+        loadLive(recovery = true)
+        idle()
+        assertNotSame(first, player())
+        assertEquals("playing", service.snapshot().getString("status"))
+    }
+    @Test fun aSilentLiveRouteIsReportedInsteadOfBufferingForever() {
+        val liveUrl = "http://127.0.0.1:1234/live/token/42.aac"
+        // The room's route answers the request but never delivers audio.
+        ShadowMediaPlayer.addMediaInfo(DataSource.toDataSource(liveUrl), ShadowMediaPlayer.MediaInfo(0, 60_000))
+        val events = mutableListOf<JSONObject>()
+        PlaybackService.resolveListener = { request, payload ->
+            if (payload.optString("kind") == "diagnostic") events.add(payload.getJSONObject("event"))
+            else requests.add(request to payload)
+        }
+        service.onStartCommand(Intent(service, PlaybackService::class.java).setAction("load")
+            .putExtra("id", "live:42").putExtra("title", "直播").putExtra("artist", "主播")
+            .putExtra("url", liveUrl), 0, 1)
+        idle()
+        assertEquals("buffering", service.snapshot().getString("status"))
+        val looper = shadowOf(android.os.Looper.getMainLooper())
+        looper.idleFor(java.time.Duration.ofMillis(8_100))
+        // One silent window reopens the route.
+        assertEquals(1, events.count { it.optString("step") == "recovery" && it.optString("code") == "live_reopen" })
+        assertEquals("buffering", service.snapshot().getString("status"))
+        // A second silent window must still be watched: before this the ticker
+        // stopped after the reopen and the player buffered forever.
+        looper.idleFor(java.time.Duration.ofMillis(8_100))
+        assertEquals("error", service.snapshot().getString("status"))
+        assertEquals("live_no_data", service.snapshot().getString("errorCode"))
+        val failure = events.last { it.optString("step") == "start" && it.optString("outcome") == "failed" }
+        assertEquals("live_no_data", failure.getString("code"))
+        assertTrue(events.any { it.optString("step") == "recovery" && it.optString("outcome") == "failed" && it.optString("code") == "live_no_data" })
+    }
 }
 
 @Implements(MediaSession::class)

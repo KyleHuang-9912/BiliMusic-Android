@@ -7,6 +7,10 @@ mod comments;
 pub use comments::{CommentItem, CommentPage};
 #[path = "bilibili_creators.rs"]
 mod creators;
+#[path = "bilibili_live.rs"]
+mod live;
+#[path = "bilibili_recommend.rs"]
+mod recommend;
 #[cfg(test)]
 pub(crate) use audio::prefer_progressive_startup;
 use audio::*;
@@ -623,6 +627,9 @@ pub struct BilibiliProvider {
     details: RwLock<HashMap<(u64, String), DetailEntry>>,
     player_metadata: RwLock<HashMap<(u64, String, i64), PlayerMetadataEntry>>,
     page_slots: Semaphore,
+    /// Visitor fingerprint (`buvid3`/`buvid4`), which the live endpoints expect
+    /// even for anonymous requests and answer 412 without.
+    visitor_cookies: tokio::sync::OnceCell<()>,
 }
 
 impl BilibiliProvider {
@@ -642,6 +649,7 @@ impl BilibiliProvider {
             details: RwLock::new(HashMap::new()),
             player_metadata: RwLock::new(HashMap::new()),
             page_slots: Semaphore::new(3),
+            visitor_cookies: tokio::sync::OnceCell::new(),
         })
     }
 
@@ -1744,6 +1752,15 @@ impl BilibiliProvider {
         session: Option<&str>,
     ) -> reqwest::RequestBuilder {
         let request = client.get(url.clone());
+        // The live endpoints expect the live site as context; the shared default
+        // is the main site.
+        let request = if url.host_str() == Some("api.live.bilibili.com") {
+            request
+                .header(REFERER, HeaderValue::from_static("https://live.bilibili.com/"))
+                .header(ORIGIN, HeaderValue::from_static("https://live.bilibili.com"))
+        } else {
+            request
+        };
         match session {
             Some(session) => {
                 // Explicit login headers otherwise replace the jar's visitor cookies.
@@ -1770,6 +1787,45 @@ impl BilibiliProvider {
             }
             None => request,
         }
+    }
+
+    /// Loads the visitor fingerprint once per process.
+    ///
+    /// `buvid3` is issued by the web client and stored as a cookie; without it
+    /// several live endpoints answer HTTP 412 even when the request is anonymous.
+    pub(crate) async fn ensure_visitor_cookies(&self) {
+        self.visitor_cookies
+            .get_or_init(|| async {
+                let Ok(url) = Url::parse("https://api.bilibili.com/x/frontend/finger/spi") else {
+                    return;
+                };
+                let Ok(response) = self.client.get(url.clone()).send().await else {
+                    return;
+                };
+                let Ok(value) = response.json::<serde_json::Value>().await else {
+                    return;
+                };
+                let data = &value["data"];
+                let (Some(fingerprint), Some(extra)) =
+                    (data["b_3"].as_str(), data["b_4"].as_str())
+                else {
+                    return;
+                };
+                if fingerprint.is_empty() {
+                    return;
+                }
+                self.cookies.add_cookie_str(
+                    &format!("buvid3={fingerprint}; Domain=.bilibili.com; Path=/"),
+                    &url,
+                );
+                if !extra.is_empty() {
+                    self.cookies.add_cookie_str(
+                        &format!("buvid4={extra}; Domain=.bilibili.com; Path=/"),
+                        &url,
+                    );
+                }
+            })
+            .await;
     }
 
     async fn csrf_token(&self) -> Result<String, ProviderError> {

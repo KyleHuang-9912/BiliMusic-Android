@@ -60,11 +60,18 @@ impl CommandError {
             }
             ProviderError::WriteUnconfirmed => Self::new("bili_write_unconfirmed", message, false),
             ProviderError::AccountChanged => Self::new("account_changed", message, false),
-            ProviderError::Network(error) => Self::new(
-                "provider_error",
-                format!("网络请求失败: {}", error.without_url()),
-                true,
-            ),
+            ProviderError::Network(error) => {
+                // reqwest reports an HTTP error status as a transport failure;
+                // keep the number so an export names it (412 and 403 matter).
+                let status = error.status().map(|status| status.as_u16());
+                let mut result = Self::new(
+                    "provider_error",
+                    format!("网络请求失败: {}", error.without_url()),
+                    true,
+                );
+                result.http_status = status;
+                result
+            }
             error => Self::provider(error),
         }
     }

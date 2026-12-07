@@ -231,6 +231,10 @@ fn safe_code(value: &str) -> bool {
             | "source_unavailable"
             | "source_expired"
             | "invalid_source"
+            | "live_unsupported"
+            | "live_reopen"
+            | "live_no_data"
+            | "duplicate_live_load"
             | "offline_unavailable"
             | "audio_stalled"
             | "video_stalled"
@@ -800,6 +804,14 @@ mod tests {
         for code in ["native_observation_failed", "native_loudness_unavailable"] {
             let mut failure =
                 Input::new(&operation(), Area::Playback, Step::Control, Outcome::Failed);
+            failure.code = Some(code.into());
+            assert_eq!(failure.sanitized().unwrap().code.as_deref(), Some(code));
+        }
+        // Both live failures are user-visible outcomes of the native watchdog; an
+        // export that drops one cannot say why the live route stopped.
+        for code in ["live_no_data", "audio_stalled", "live_reopen", "live_unsupported"] {
+            let mut failure =
+                Input::new(&operation(), Area::Playback, Step::Start, Outcome::Failed);
             failure.code = Some(code.into());
             assert_eq!(failure.sanitized().unwrap().code.as_deref(), Some(code));
         }

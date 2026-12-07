@@ -234,6 +234,18 @@ async fn resolve_inner(
 ) -> Result<Value, CommandError> {
     let expected_session = payload["accountSession"].as_str();
     let mut track = payload["track"].clone();
+    // A live room plays through the local audio-only proxy and has no BVID to
+    // re-resolve; reopening the proxy route belongs to the native player.
+    if track["id"]
+        .as_str()
+        .is_some_and(|id| id.starts_with("live:"))
+    {
+        return Err(CommandError::new(
+            "live_unsupported",
+            "直播声音不支持后台重新解析",
+            false,
+        ));
+    }
     // Check briefly under the account gate; sync network requests must not block playback.
     let sync = app.state::<crate::sync::SyncState>();
     let gate = sync.account_gate.lock().await;

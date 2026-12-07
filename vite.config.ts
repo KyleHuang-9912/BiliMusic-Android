@@ -1,8 +1,19 @@
 import { defineConfig, type Plugin } from 'vite'
 import react from '@vitejs/plugin-react'
+import { readFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { readdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
+
+/** Local builds are numbered so two builds of the same release stay distinguishable. */
+function localBuildNumber() {
+  try {
+    const value = Number(JSON.parse(readFileSync(new URL('./local-build.json', import.meta.url), 'utf8')).build)
+    return Number.isInteger(value) && value > 0 ? value : 1
+  } catch {
+    return 1
+  }
+}
 
 function frontendProvenance(edition: string): Plugin {
   let target: string | string[] | false
@@ -63,14 +74,16 @@ export default defineConfig(({ mode }) => ({
   }] : process.env.TAURI_ENV_PLATFORM === 'android' ? [androidWebViewPreflight] : [])],
   define: {
     'import.meta.env.VITE_BILIMUSIC_EDITION': JSON.stringify(mode === 'large-screen' ? 'large-screen' : 'standard'),
-    __BILIMUSIC_BUILD_NUMBER__: Number(process.env.BILIMUSIC_BUILD_NUMBER ?? '1'),
+    __BILIMUSIC_BUILD_NUMBER__: Number(process.env.BILIMUSIC_BUILD_NUMBER ?? localBuildNumber()),
   },
   clearScreen: false,
   server: {
     host: process.env.TAURI_DEV_HOST || '127.0.0.1',
     port: 1420,
     strictPort: true,
-    watch: { ignored: ['**/artifacts/**', '**/dist-large-screen/**'] },
+    // Atomic-write editors swap a file through a short-lived temp folder;
+    // watching it races the rename and crashes the dev server (EBUSY).
+    watch: { ignored: ['**/artifacts/**', '**/dist-large-screen/**', '**/*.tmpdir/**', '**/.*.tmpdir/**'] },
   },
   envPrefix: ['VITE_', 'TAURI_'],
   build: {

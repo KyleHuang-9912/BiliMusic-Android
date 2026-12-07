@@ -1,5 +1,6 @@
 import type { DownloadRecord } from '../domain/downloads'
 import type { Track } from '../domain/track'
+import type { LiveRoom } from '../services/live'
 
 /**
  * Development-only fixtures so the browser preview can show populated lists
@@ -32,3 +33,10 @@ export const previewDownloads: DownloadRecord[] = [
 export const previewDownloadedTrackIds = new Set(previewDownloads.filter(row => row.status === 'completed').map(row => row.trackId))
 
 export const previewLibraryTracks: Track[] = previewTracks
+
+/** Browser preview of the followed-creators live list. */
+export const previewLiveRooms: LiveRoom[] = [
+  { roomId: 5050, uid: 1001, uname: '林川', title: '深夜电台 · 一起听歌', online: 128400, area: '唱见电台' },
+  { roomId: 22637261, uid: 1002, uname: '鹿川', title: '城市夜跑直播｜随机歌单', online: 8642, area: '生活娱乐' },
+  { roomId: 5440, uid: 1003, uname: '夏野', title: '钢琴即兴 · 点歌中', online: 1290, area: '音乐现场' },
+]

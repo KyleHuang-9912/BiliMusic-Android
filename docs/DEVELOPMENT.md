@@ -28,6 +28,16 @@ cargo fmt --check --manifest-path src-tauri/Cargo.toml
 
 联网提供商测试默认跳过，可用 `npm run test:rust -- -- --ignored` 单独执行。它们受平台风控与服务可用性影响，不作为普通 CI 的通过条件。
 
+### 本地版本号
+
+界面显示的版本来自 `package.json` 的 `0.4.5` 加上本地构建号（`0.4.5.2`）。每次本地修改后执行：
+
+```bash
+npm run version:bump
+```
+
+它只自增 `local-build.json`，不影响发行版本、Android `versionCode` 与 iOS `bundleVersion`；CI 使用 `BILIMUSIC_BUILD_NUMBER` 时以其为准。
+
 ## 打包
 
 ```bash

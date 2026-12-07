@@ -14,14 +14,12 @@ import { captureStagePreview, mountStagePreview } from './stageBackPreview'
 import { HOME_ROUTE, PROFILE_ROUTE, navLabel, navigation } from './navigation'
 import { focusSearch } from '../shared/focusSearch'
 import { offlineUnavailable, useOfflinePlayback } from '../features/player/offlinePlayback'
-import { useUpdateStore } from '../services/updates'
 import { trackSubtitle } from '../domain/sourceTitle'
 import { accountQueryKey } from '../services/queryKeys'
 import { restoreScroll } from '../shared/restoreScroll'
 import {useOrganizer} from '../shared/useOrganizer'
 import {useListPreferences,playlistEntity} from '../services/listPreferences'
 import {rankList} from '../services/listOrdering'
-import { useSyncAttention, revealSync } from '../services/syncAttention'
 import { CreatorsView } from '../features/collections/CreatorsView'
 import { createLinkedPlaylist } from '../services/desktopApi'
 import { PlaylistEntry } from '../features/library/PlaylistEntry'
@@ -38,6 +36,7 @@ import { MyView } from '../features/settings/MyView'
 import { PersonalView } from '../features/settings/PersonalView'
 import { SettingsView } from '../features/settings/SettingsView'
 import { DownloadsView } from '../features/downloads/DownloadsView'
+import { LiveView } from '../features/live/LiveView'
 import { DownloadedMark } from '../features/downloads/DownloadedMark'
 import { useDownloadedTrackIds } from '../features/downloads/downloadIndex'
 import { hydrateVisibleTracks } from '../features/sync/librarySync'
@@ -45,6 +44,7 @@ import { LyricsBackdrop } from '../features/lyrics/LyricsBackdrop'
 import { setImmersiveWindow } from '../services/immersiveWindow'
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react'
 import { useVisibilityRules } from '../services/contentVisibility'
+import { devPreview, previewLibraryTracks } from '../shared/devPreview'
 import { currentDisplayVersion } from '../shared/version'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
@@ -73,14 +73,18 @@ import {
   Waves,
   Sun,
   Moon,
+  RotateCw,
 } from 'lucide-react'
-import { startPlaybackOnLaunch, usePlayerStore } from '../features/player/playerStore'
+import { useHomeLayout } from '../services/homeLayout'
+import { startPlaybackOnLaunch, retryCurrentPlayback, stopAutomaticReconnect, usePlayerStore } from '../features/player/playerStore'
 import { installWindowShortcuts } from './windowShortcuts'
 import { connectMediaSession } from '../features/player/mediaSession'
 import { SearchView } from '../features/search/SearchView'
 import { ScopedSearchField } from '../features/search/ScopedSearchField'
 import { SearchField } from '../features/search/SearchField'
 import { LibraryView, MusicLibraryView } from '../features/library/LibraryView'
+import { HomeRecentStrip } from '../features/library/HomeRecentStrip'
+import { RecommendVideos } from '../features/home/RecommendVideos'
 import { LyricsView } from '../features/lyrics/LyricsView'
 import { formatDuration } from '../shared/time'
 import { clearSearchHistory, commandErrorMessage, createPlaylist, getVideoParts, saveLibraryTrack, FAVORITES_PLAYLIST, inDesktopShell, listPlaylists, listRecentTracks, listSearchHistory, toggleStoredFavorite } from '../services/desktopApi'
@@ -131,8 +135,8 @@ export function App() {
   useEffect(() => { void startPlaybackOnLaunch().catch(() => undefined) }, [])
   useEffect(() => { document.getElementById('app-bootstrap')?.remove() }, [])
   const compact=useCompactLayout()
-  const updateAvailable = useUpdateStore(state => state.result?.status === 'available')
-  const syncAttention = useSyncAttention(state => state.library || state.statistics)
+  const homeRecentVisible = useHomeLayout(state => state.recent)
+  const homeRecommendVisible = useHomeLayout(state => state.recommend)
   const [playlistsExpanded, setPlaylistsExpanded] = useState(() => localStorage.getItem('playlists-expanded') !== 'false')
   const [sleepTimerOpen, setSleepTimerOpen] = useState(false)
   const searchInput = useRef<HTMLInputElement>(null)
@@ -288,14 +292,19 @@ export function App() {
   const activeCreatorFolder=activeNav.startsWith('creator-folder:')?activeNav.slice('creator-folder:'.length):undefined
   const libraryDetail = activeNav.startsWith('playlist:') || activeFolder !== undefined || activeCreatorFolder!==undefined
   const searchActive = activeNav === '搜索' && !selectedCollection
+  const homeBlank = isMobile && searchActive && !submittedQuery && !homeRecentVisible && !homeRecommendVisible
   const homeActive = !selectedCollection && !androidSub && (activeNav === '此刻' || compact && activeNav === '收藏库')
   const hubActive = !selectedCollection && !compact && activeNav === '收藏库'
   const musicActive = !selectedCollection && activeNav === '音乐库'
   const creatorsActive = !selectedCollection && activeNav === '关注'
+  const liveActive = !selectedCollection && activeNav === '直播'
   const settingsActive = !selectedCollection && activeNav === '我的'
   const detailActive = !!selectedCollection || libraryDetail
   const pageAccount = accountEpoch()
   const recentHomeTracks = useListDataDuringNavigation(homeTracks.data, 'home-recent')
+  // Development preview only: the browser has no database, so seed the home
+  // rail the same way the library and downloads previews are seeded.
+  const homeRecentRows = devPreview && !inDesktopShell && !recentHomeTracks?.length ? previewLibraryTracks : recentHomeTracks
   const loadingRecentHome = homeTracks.isLoading || Boolean(homeTracks.data && !recentHomeTracks)
   const recentHomeActive = homeActive && !compact
   const recentHomeTable = useRef<HTMLDivElement>(null)
@@ -345,7 +354,6 @@ export function App() {
     setAndroidSub(null)
     if (id === '搜索') { openSearchInput(); return }
     setActiveNav(id)
-    if (id === PROFILE_ROUTE && syncAttention) revealSync()
     resetCollection(); setLyricsOpen(false)
   }
   const openPlaylist = (id: string) => openLibraryPage(`playlist:${id}`)
@@ -357,6 +365,7 @@ export function App() {
     onCreate={() => setCreatingPlaylist(true)} onImport={() => setImportOpen(true)}
     onCollectionOpen={openCollection} onOpenFolder={openFolder} onOpenCreatorFolder={openCreatorFolder} section={hubSection} onSectionChange={setHubSection}/>
   const current = usePlayerStore((state) => state.current)
+  const live = usePlayerStore((state) => state.live)
   useEffect(() => {
     if (!inDesktopShell || current?.source.provider !== 'bilibili' || current.partCount || current.resolveParts) return
     const epoch = accountEpoch()
@@ -427,6 +436,7 @@ export function App() {
   const updatePlayerTrack = usePlayerStore((state) => state.updateTrack)
   const clearQueue = usePlayerStore((state) => state.clearQueue)
   const playbackError = usePlayerStore((state) => state.error)
+  const reconnect = usePlayerStore((state) => state.reconnect)
   useEffect(()=>{
     if(!miniPlayerSupported)return
     let cancelled=false
@@ -602,10 +612,10 @@ export function App() {
         if (lyricsOpen) setLyricsOpen(false)
         else showLyrics(event.currentTarget, !compactPlayer || event.detail === 0)
       }} disabled={!current} aria-expanded={lyricsOpen} aria-label={lyricsOpen ? (duplicatePreview ? '返回查重' : '收起歌词') : '打开歌词'}>
-        {!(wideTabletDock && showCollapse) && <><Artwork src={current?.coverUrl} className="dock-cover" adaptAspect /><span className="dock-track-copy"><strong>{current?.title || '尚未播放'}</strong><small>{current ? <>{downloaded.has(current.id) && <DownloadedMark/>}{trackSubtitle(current)}</> : '从音乐库选择歌曲'}</small></span></>}
+        {!(wideTabletDock && showCollapse) && <><Artwork src={current?.coverUrl} className="dock-cover" adaptAspect /><span className="dock-track-copy"><strong>{current?.title || '尚未播放'}</strong><small>{current ? <>{live ? <><span className="live-chip">直播中</span>{live.uname}</> : <>{downloaded.has(current.id) && <DownloadedMark/>}{trackSubtitle(current)}</>}</> : '从音乐库选择歌曲'}</small></span></>}
         <span className="dock-lyrics-collapse" aria-hidden="true"><ChevronDown size={16} /><span>{duplicatePreview ? '返回查重' : '收起歌词'}</span></span>
       </button>
-      <button className={current?.liked ? 'dock-heart liked' : 'dock-heart'} disabled={!current} aria-busy={favoritePending}
+      <button className={current?.liked ? 'dock-heart liked' : 'dock-heart'} disabled={!current || Boolean(live)} aria-busy={favoritePending}
         aria-label={current?.liked ? '取消喜欢当前歌曲' : '喜欢当前歌曲'} aria-pressed={Boolean(current?.liked)}
         onClick={() => void toggleCurrentFavorite()}><Heart size={19} fill={current?.liked ? 'currentColor' : 'none'} /></button>
     </div>
@@ -633,7 +643,7 @@ export function App() {
           {queueFeedback && (!compactPlayer || expanded === lyricsOpen) && <div className="queue-switch-notice" key={queueFeedback.serial} role="status">
             <ListMusic size={15}/><span>{queueFeedback.title ? `已切换到 ${queueFeedback.title}` : '已切换播放队列'}</span>
           </div>}
-          <div className="dock-controls"><PlaybackModeButton /><button aria-label="上一首" onClick={previous}><SkipBack size={19} fill="currentColor" /></button><button aria-label={status === 'playing' || status === 'buffering' || status === 'resolving' ? '暂停' : '播放'} className="play-toggle" onClick={toggle}>{status === 'playing' || status === 'buffering' || status === 'resolving' ? <Pause fill="currentColor" /> : <Play fill="currentColor" />}</button><button aria-label="下一首" onClick={() => void next()}><SkipForward size={19} fill="currentColor" /></button><button ref={(isMobile ? !compactPlayer || expanded === lyricsOpen : immersiveDesktop === desktopLyrics) ? queueTrigger : undefined} className={queueOpen ? 'queue-control active' : 'queue-control'} aria-label="播放队列" aria-expanded={queueOpen} onClick={toggleQueue}><ListMusic size={18} /></button></div>
+          <div className="dock-controls">{!live && <PlaybackModeButton />}<button aria-label="上一首" disabled={Boolean(live)} onClick={previous}><SkipBack size={19} fill="currentColor" /></button><button aria-label={status === 'playing' || status === 'buffering' || status === 'resolving' ? '暂停' : '播放'} className="play-toggle" onClick={toggle}>{status === 'playing' || status === 'buffering' || status === 'resolving' ? <Pause fill="currentColor" /> : <Play fill="currentColor" />}</button><button aria-label="下一首" disabled={Boolean(live)} onClick={() => void next()}><SkipForward size={19} fill="currentColor" /></button><button ref={(isMobile ? !compactPlayer || expanded === lyricsOpen : immersiveDesktop === desktopLyrics) ? queueTrigger : undefined} className={queueOpen ? 'queue-control active' : 'queue-control'} aria-label="播放队列" aria-expanded={queueOpen} disabled={Boolean(live)} onClick={toggleQueue}><ListMusic size={18} /></button></div>
           <PlayerProgress chapters={detailDock ? chapters.items : undefined}
             endControl={phoneChapters ? <ChapterTrigger model={chapters} variant="time"/> : undefined}/>
         </div>
@@ -648,7 +658,7 @@ export function App() {
       {isMobile && immersivePresent && !compactPlayer && <LyricsBackdrop cover={current?.coverUrl} className="immersive-backdrop" open={lyricsOpen} />}
       <aside inert={browseInert || queueSheet && queueOpen} className="rail" aria-label="主导航">
         <button className="brand-mark" aria-label="BiliMusic 首页" onClick={() => { resetCollection(); setAndroidSub(null); setActiveNav(HOME_ROUTE) }}>
-          <Waves size={23} strokeWidth={2.5} />
+          <img src="/app-icon-ui.png" alt="" width={32} height={32}/>
         </button>
         <nav className="rail-nav">
           {navigation.filter(item=>!compact||(item.id!=='收藏库' && item.id!=='关注')).map(({ id, label, icon: Icon }) => (
@@ -657,10 +667,10 @@ export function App() {
               key={id}
               onClick={() => openNav(id)}
               title={label}
-              aria-label={id === PROFILE_ROUTE ? `我的${syncAttention ? `，${syncAttention}` : updateAvailable ? '，有新版本' : ''}` : label}
+              aria-label={id === PROFILE_ROUTE ? '我的' : label}
               aria-current={navIsActive(id) ? 'page' : undefined}
             >
-              <Icon size={20} />{id === PROFILE_ROUTE && syncAttention && <span className="sync-nav-warning" aria-hidden="true">!</span>}{id === PROFILE_ROUTE && updateAvailable && !syncAttention && <span className="update-nav-dot" aria-hidden="true"/>}<span className="mobile-nav-label">{label}</span>
+              <Icon size={20} /><span className="mobile-nav-label">{label}</span>
             </button>
           ))}
         </nav>
@@ -699,7 +709,7 @@ export function App() {
 
       <main inert={browseInert || queueSheet && queueOpen} className="content-stage" data-stage-route={pageKey} data-edge-back={isMobile && backPreview ? '' : undefined}>
         {isMobile && <div className="stage-back-preview" ref={previewHost} aria-hidden="true" inert/>}
-        <div ref={stageFrame} className="stage-route-frame" data-edge-track>
+        <div ref={stageFrame} className="stage-route-frame" data-edge-track data-home-blank={homeBlank ? "true" : undefined}>
         <form className={`topbar ${searchActive ? 'searching' : ''}${selectedCollection ? ' scoped-content-search' : ''}`} onSubmit={submitSearch}>
           <div className="mobile-page-heading">
             {(libraryDetail || selectedCollection || androidSub) && <button type="button" aria-label="返回上一页" onClick={selectedCollection ? closeCollection : libraryDetail ? closeLibraryPage : closeAndroidSub}><ArrowLeft size={18}/></button>}
@@ -719,7 +729,12 @@ export function App() {
           <div className="topbar-actions">{miniPlayerSupported&&<button type="button" aria-label="迷你播放器" title="迷你播放器 · 置顶悬浮" disabled={miniBusy||!windowReady} onClick={()=>void changeMiniMode(true)}><PictureInPicture2 size={19}/></button>}<button type="button" className="theme-toggle" aria-label={theme === 'dark' ? '切换浅色主题' : '切换深色主题'} title={theme === 'dark' ? '切换浅色主题' : '切换深色主题'} onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}>{theme === 'dark' ? <Sun size={19} /> : <Moon size={19} />}</button><AccountControl /></div>
         </form>
 
-        <div className="stage-scroll" ref={searchScroll} hidden={!searchActive}>{submittedQuery ? <SearchView key={submittedQuery} query={submittedQuery} active={searchActive} onCollectionOpen={openCollection} /> : <section className="discover-view search-landing"><span className="eyebrow">SEARCH</span><h2>寻找下一首歌</h2><p>搜索歌曲、歌手、B站音乐与有声内容。</p><div className="quick-actions">{['音乐现场', '纯音乐 合集', '游戏原声', '有声书', '爵士', '钢琴'].map((keyword) => <button key={keyword} onClick={() => openSearch(keyword)}><Search /><strong>{keyword}</strong><ChevronRight /></button>)}</div></section>}</div>
+        <div className="stage-scroll" ref={searchScroll} hidden={!searchActive}>{submittedQuery ? <SearchView key={submittedQuery} query={submittedQuery} active={searchActive} onCollectionOpen={openCollection} /> : <section className="discover-view search-landing">
+          {isMobile && homeRecentVisible && <HomeRecentStrip tracks={homeRecentRows} currentId={current?.id}
+            onOpen={() => openAndroidSub('recent')}
+            onPlay={track => void usePlayerStore.getState().playFromList(homeRecentRows || [], track.id)}/>}
+          {homeRecommendVisible && <RecommendVideos/>}
+        </section>}</div>
         <div className="stage-scroll" ref={contentScroll} hidden={!detailActive}>
           {[...new Map([...collectionHistory.current.map(entry => entry.item), selectedCollection].filter((item): item is Collection => Boolean(item)).map(item => [item.bvid,item])).values()].map(item => <div key={item.bvid} className="collection-route" hidden={item.bvid !== selectedCollection?.bvid}>
             <CollectionDetail item={item} onBack={closeCollection} hideBack active={item.bvid === selectedCollection?.bvid}
@@ -753,10 +768,11 @@ export function App() {
           </section>
 
           {compact ? hub : <><section className="quick-actions">
-            <button onClick={openSearchInput}><span className="quick-icon coral-bg"><Sparkles /></span><span><strong>探索音乐</strong><small>寻找下一首歌</small></span><ChevronRight /></button>
             <button onClick={() => { openSearch('放松 纯音乐') }}><span className="quick-icon cyan-bg"><Waves /></span><span><strong>此刻放松</strong><small>搜索舒缓旋律</small></span><ChevronRight /></button>
             <button onClick={() => setActiveNav('音乐库')}><span className="quick-icon blue-bg"><ListMusic /></span><span><strong>我的音乐</strong><small>回到你的收藏</small></span><ChevronRight /></button>
           </section>
+
+          {homeRecommendVisible && <RecommendVideos/>}
 
           <section className="tracks-section">
             <header><div><span className="eyebrow">RECENTLY PLAYED</span><h3>最近听过的声音</h3></div><button onClick={() => { setLibraryTab('recent'); setActiveNav('音乐库') }}>查看全部 <ChevronRight size={16} /></button></header>
@@ -770,7 +786,7 @@ export function App() {
                       {isCurrent ? <PlayingMark /> : <><span>{index + 1}</span><Play className="hover-play" size={15} fill="currentColor" /></>}
                     </button>
                     <span className="track-title"><button className="home-cover-button" disabled={offlineUnavailable(track, offline)} onClick={() => void usePlayerStore.getState().playFromList(homeTracks.data||[],track.id)} aria-label={`播放 ${track.title} 封面`}><Artwork src={track.coverUrl} className="mini-cover" adaptAspect /></button><strong>{track.title}</strong></span>
-                    <span>{track.artist || '歌手未知'}</span><span>{track.album || '专辑未知'}</span><span>{formatDuration(track.durationSeconds)}</span>
+                    <span>{trackSubtitle(track) || '歌手未知'}</span><span>{track.album || '专辑未知'}</span><span>{formatDuration(track.durationSeconds)}</span>
                     <div className="row-actions"><PlaylistButton track={track} /><TrackMenuButton track={track} tracks={homeTracks.data}/></div>
                   </div>
                 )
@@ -787,6 +803,9 @@ export function App() {
         </RetainedStagePage>
         <RetainedStagePage key={`creators:${pageAccount}`} active={creatorsActive}>
           <CreatorsView followed onOpen={openCollection} onOpenFolder={openCreatorFolder}/>
+        </RetainedStagePage>
+        <RetainedStagePage key={`live:${pageAccount}`} active={liveActive}>
+          <LiveView active={liveActive}/>
         </RetainedStagePage>
         <div className="stage-scroll" hidden={!settingsActive}>
           {settingsActive && <MyView onOpenDownloads={() => { setLibraryTab('downloads'); setActiveNav('音乐库') }}/>}
@@ -828,7 +847,7 @@ export function App() {
         </header>
         <div className="now-card">
           <Artwork src={current?.coverUrl} className="now-art" />
-          <div className="now-meta"><div><strong>{current?.title || '尚未播放'}</strong><small>{current ? trackSubtitle(current) : '选择一首歌开始'}</small></div><button className={current?.liked ? 'icon-action liked' : 'icon-action'} onClick={() => void toggleCurrentFavorite()} disabled={!current}><Heart size={19} fill={current?.liked ? 'currentColor' : 'none'} /></button></div>
+          <div className="now-meta"><div><strong>{current?.title || '尚未播放'}</strong><small>{current ? trackSubtitle(current) : '选择一首歌开始'}</small></div><button className={current?.liked ? 'icon-action liked' : 'icon-action'} onClick={() => void toggleCurrentFavorite()} disabled={!current || Boolean(live)}><Heart size={19} fill={current?.liked ? 'currentColor' : 'none'} /></button></div>
         </div>
         <QueueList open={queueOpen} visible={queuePresent} sorting={queueSorting} />
       </aside>
@@ -845,12 +864,15 @@ export function App() {
         {renderLyrics()}
         {renderDock(true)}
       </div>}
-      {(playbackError || actionError) && <div className="playback-error" role="alert">
-        {playbackError ? <PlaybackErrorText issue={playbackError}/> : <span>{actionError}</span>}
+      {(playbackError || actionError || reconnect) && <div className={`playback-error${reconnect ? ' reconnecting' : ''}`} role={reconnect ? 'status' : 'alert'}>
+        {reconnect ? <span className="reconnect-status"><RotateCw size={15} className="spin" aria-hidden="true"/><span>{reconnect.phase === 'connecting' ? '连接中断，正在重新连接…' : '连接中断，即将自动重连…'}（{reconnect.attempt}/{reconnect.total}）</span></span>
+          : playbackError ? <PlaybackErrorText issue={playbackError}/> : <span>{actionError}</span>}
         <div className="playback-issue-actions">
-          {playbackError && status === 'error' && current && <button onClick={() => void toggle()}>重试</button>}
-          {playbackError && <CopyPlaybackDiagnostics issue={playbackError} track={current}/>}
-          <button onClick={() => { setActionError(''); usePlayerStore.setState({ error: null }) }}>关闭</button>
+          {reconnect ? <button onClick={() => stopAutomaticReconnect()}>停止重连</button> : <>
+            {playbackError && status === 'error' && current && <button onClick={() => retryCurrentPlayback()}>重试</button>}
+            {playbackError && <CopyPlaybackDiagnostics issue={playbackError} track={current}/>}
+            <button onClick={() => { setActionError(''); usePlayerStore.setState({ error: null }) }}>关闭</button>
+          </>}
         </div>
       </div>}
       <SleepTimer open={sleepTimerOpen} onClose={() => setSleepTimerOpen(false)}/>

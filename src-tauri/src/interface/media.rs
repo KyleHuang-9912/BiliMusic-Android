@@ -1,11 +1,12 @@
 use super::error::CommandError;
 use crate::infrastructure::{
     database::{Database, account_session},
+    media_proxy::MediaProxy,
     providers::bilibili::*,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use tauri::{Manager, State};
 #[derive(Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -354,6 +355,155 @@ pub async fn bili_creator_catalog(
         )
         .await
         .map_err(CommandError::bilibili)
+}
+
+/// How often the cached following list is compared with the cloud. Membership
+/// changes rarely, and the compare costs a single page request while every
+/// refresh in between only re-reads live status for the cached ids.
+const LIVE_FOLLOWING_COMPARE_MS: i64 = 10 * 60 * 1000;
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+#[tauri::command]
+pub async fn bili_live_following(
+    database: State<'_, Database>,
+    provider: State<'_, BilibiliProvider>,
+    force: Option<bool>,
+) -> Result<Value, CommandError> {
+    use crate::infrastructure::repositories::live_followings;
+    let force = force.unwrap_or(false);
+    let (mut mids, cached) = {
+        let connection = database
+            .0
+            .lock()
+            .map_err(|_| CommandError::database("数据库正忙"))?;
+        (
+            live_followings::mids(&connection).map_err(CommandError::database)?,
+            live_followings::state(&connection).map_err(CommandError::database)?,
+        )
+    };
+    let now = now_ms();
+    let (mut uid, mut total, mut synced_at) = cached.unwrap_or((0, 0, 0));
+    let mut compared = false;
+    if mids.is_empty() {
+        // First run: the list has to come from the cloud. This also proves the
+        // account is signed in, which is why the login error surfaces here.
+        uid = provider
+            .live_account_uid()
+            .await
+            .map_err(CommandError::bilibili)?;
+        let (fresh, fresh_total) = provider
+            .live_following_all()
+            .await
+            .map_err(CommandError::bilibili)?;
+        {
+            let mut connection = database
+                .0
+                .lock()
+                .map_err(|_| CommandError::database("数据库正忙"))?;
+            live_followings::replace(&mut *connection, &fresh, fresh_total, uid, now)
+                .map_err(CommandError::database)?;
+        }
+        mids = fresh;
+        total = fresh_total;
+        synced_at = now;
+        compared = true;
+    } else if force || now - synced_at >= LIVE_FOLLOWING_COMPARE_MS {
+        compared = true;
+        // One page is enough to notice a new follow (it lands on page 1) or a
+        // changed total; the full walk only runs when the list really moved.
+        // A failed compare keeps the cached list: a transient API error must not
+        // hide a list that still works, and the next refresh retries.
+        if let Ok(page) = provider.live_following_page(1).await {
+            let known: std::collections::HashSet<i64> = mids.iter().copied().collect();
+            if page.total != total || page.mids.iter().any(|mid| !known.contains(mid)) {
+                if let Ok((fresh, fresh_total)) = provider.live_following_all().await {
+                    if let Ok(current) = provider.live_account_uid().await {
+                        uid = current;
+                    }
+                    {
+                        let mut connection = database
+                            .0
+                            .lock()
+                            .map_err(|_| CommandError::database("数据库正忙"))?;
+                        live_followings::replace(&mut *connection, &fresh, fresh_total, uid, now)
+                            .map_err(CommandError::database)?;
+                    }
+                    mids = fresh;
+                    total = fresh_total;
+                    synced_at = now;
+                }
+            } else {
+                let connection = database
+                    .0
+                    .lock()
+                    .map_err(|_| CommandError::database("数据库正忙"))?;
+                live_followings::touch(&connection, now).map_err(CommandError::database)?;
+                synced_at = now;
+            }
+        }
+    }
+    let live = provider
+        .live_rooms(&mids)
+        .await
+        .map_err(CommandError::bilibili)?;
+    Ok(json!({
+        "uid": uid,
+        "scanned": mids.len(),
+        "followed": total.max(mids.len() as i64),
+        "live": live,
+        "syncedAt": synced_at,
+        "compared": compared,
+    }))
+}
+
+#[tauri::command]
+pub async fn bili_live_play_url(
+    provider: State<'_, BilibiliProvider>,
+    media_proxy: State<'_, MediaProxy>,
+    room_id: i64,
+    hls: Option<bool>,
+) -> Result<Value, CommandError> {
+    if room_id <= 0 {
+        return Err(CommandError::validation("无效的直播间编号"));
+    }
+    // Resolve first so an offline room fails here instead of inside the audio
+    // element, and hand the lines to the proxy so playback does not repeat the
+    // same API round trip before its first frame.
+    let lines = provider
+        .live_audio_urls(room_id)
+        .await
+        .map_err(CommandError::bilibili)?;
+    media_proxy.prime_live(room_id, lines).await;
+    // Android/iOS players open HLS segments; a desktop WebView has no HLS and
+    // keeps the progressive ADTS route.
+    let url = if hls.unwrap_or(false) {
+        media_proxy.live_hls_url(room_id).await
+    } else {
+        media_proxy.live_url(room_id).await
+    };
+    Ok(json!({
+        "url": url,
+        "roomId": room_id,
+    }))
+}
+
+#[tauri::command]
+pub async fn bili_recommend_videos(
+    provider: State<'_, BilibiliProvider>,
+    limit: Option<u32>,
+) -> Result<Value, CommandError> {
+    let limit = limit.unwrap_or(12).clamp(1, 20) as usize;
+    let (items, source) = provider
+        .recommend_videos(limit)
+        .await
+        .map_err(CommandError::bilibili)?;
+    Ok(json!({ "source": source, "items": items }))
 }
 
 #[cfg(test)]

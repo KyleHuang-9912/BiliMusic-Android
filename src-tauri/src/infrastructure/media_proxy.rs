@@ -1,5 +1,7 @@
 use super::{
     legacy_avc::AvcPatch,
+    live_aac::FlvAacDemuxer,
+    live_hls::{LiveHlsRoom, LIVE_HLS_IDLE_LIMIT},
     playback_cache::{CHUNK_SIZE, PlaybackCache, Variant},
 };
 use axum::{
@@ -17,7 +19,7 @@ type BlockReceiver = tokio::sync::watch::Receiver<BlockProgress>;
 type BlockStream =
     Pin<Box<dyn futures_util::Stream<Item = Result<axum::body::Bytes, std::io::Error>> + Send>>;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -70,6 +72,30 @@ struct ProxyState {
     entries: Arc<RwLock<HashMap<String, MediaEntry>>>,
     cache: Option<Arc<PlaybackCache>>,
     app: Option<tauri::AppHandle>,
+    /// Lines resolved by `bili_live_play_url`, so playback does not repeat the
+    /// API round trip before its first frame.
+    live_lines: Arc<Mutex<HashMap<i64, PrimedLiveLines>>>,
+    /// Sliding HLS segments per live room: the player opens finite segments.
+    live_hls: Arc<crate::infrastructure::live_hls::LiveHlsRooms>,
+}
+
+struct PrimedLiveLines {
+    urls: Vec<String>,
+    at: Instant,
+    /// Consumed by the first route request: a line that produced no audio must
+    /// be re-resolved for the next attempt instead of being handed out again.
+    used: bool,
+}
+
+impl PrimedLiveLines {
+    /// Lines for one route request, or `None` when they were already spent.
+    fn take_urls(&mut self) -> Option<Vec<String>> {
+        if self.used {
+            return None;
+        }
+        self.used = true;
+        Some(self.urls.clone())
+    }
 }
 
 struct ProxyServer {
@@ -112,6 +138,8 @@ impl MediaProxy {
             entries: Arc::new(RwLock::new(HashMap::new())),
             cache,
             app,
+            live_lines: Arc::new(Mutex::new(HashMap::new())),
+            live_hls: Arc::new(std::sync::Mutex::new(HashMap::new())),
         };
         let server = Self::serve(listener, state.clone());
         Ok(Self {
@@ -133,6 +161,8 @@ impl MediaProxy {
             .route("/_health/{token}", get(proxy_health))
             .route("/{token}/{media_id}", get(proxy_media))
             .route("/{token}/{media_id}/index.m3u8", get(proxy_manifest))
+            .route("/live/{token}/{file}", get(proxy_live_audio))
+            .route("/live/{token}/{room}/{file}", get(proxy_live_hls))
             .with_state(state);
         tauri::async_runtime::spawn(async move {
             if let Err(error) = axum::serve(listener, router).await {
@@ -226,6 +256,44 @@ impl MediaProxy {
     async fn local_url(&self, id: &str) -> String {
         let server = self.server.lock().await;
         format!("{}/{}/{}", server.base_url, self.state.access_token, id)
+    }
+
+    /// Audio-only HLS route for a live room: the proxy strips the video track
+    /// and publishes finite MPEG-TS segments (see `live_hls`).
+    pub async fn live_hls_url(&self, room_id: i64) -> String {
+        let server = self.server.lock().await;
+        format!(
+            "{}/live/{}/{}/index.m3u8",
+            server.base_url, self.state.access_token, room_id
+        )
+    }
+
+    /// Progressive ADTS route, kept for the desktop WebView (Chromium has no
+    /// native HLS) and as a fallback when a player cannot take HLS.
+    pub async fn live_url(&self, room_id: i64) -> String {
+        let server = self.server.lock().await;
+        format!(
+            "{}/live/{}/{}.aac",
+            server.base_url, self.state.access_token, room_id
+        )
+    }
+
+    /// Remembers the lines resolved by the play-url command so the first frame
+    /// does not wait for a second API round trip.
+    pub async fn prime_live(&self, room_id: i64, urls: Vec<String>) {
+        if urls.is_empty() {
+            return;
+        }
+        let mut lines = self.state.live_lines.lock().await;
+        lines.retain(|_, primed| primed.at.elapsed() < LIVE_LINES_TTL);
+        lines.insert(
+            room_id,
+            PrimedLiveLines {
+                urls,
+                at: Instant::now(),
+                used: false,
+            },
+        );
     }
 
     fn build_client() -> Result<Client, reqwest::Error> {
@@ -689,6 +757,685 @@ async fn proxy_health(State(state): State<ProxyState>, Path(token): Path<String>
         StatusCode::NO_CONTENT
     } else {
         StatusCode::NOT_FOUND
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Live audio: an FLV live line is demultiplexed to ADTS AAC so the platform
+// audio engine never downloads or decodes the video track.
+// ---------------------------------------------------------------------------
+
+type LiveUpstream =
+    Pin<Box<dyn futures_util::Stream<Item = Result<axum::body::Bytes, reqwest::Error>> + Send>>;
+
+/// A live line arrives at real-time rate, so silence for this long means the
+/// connection is gone even though it was never closed.
+const LIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(25);
+/// A fresh line must produce audio quickly: a room that stays silent is a
+/// broken route, not a slow one.
+const LIVE_FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(4);
+/// A CDN that accepts the request and never answers must not block the pump:
+/// without this the route waited on a hung host while the player heard nothing.
+const LIVE_LINE_OPEN_TIMEOUT: Duration = Duration::from_secs(4);
+/// Hard budget for a room that has never produced one frame. The client asks
+/// for audio within seconds, so a route that cannot deliver must end its body
+/// and let the player reopen (or the app retry) instead of streaming silence.
+const LIVE_NO_DATA_BUDGET: Duration = Duration::from_secs(10);
+/// Once audio has flowed, a silent patch is tolerated longer than the first one.
+const LIVE_FRAME_TIMEOUT: Duration = Duration::from_secs(15);
+/// Connections with no audio at all before the route gives up, so a dead room
+/// fails in seconds instead of after the whole reconnect budget.
+const LIVE_SILENT_ATTEMPTS: u8 = 2;
+/// Reconnects per session. The budget is refilled after a line stays healthy,
+/// so an early hiccup cannot end a long listen.
+const LIVE_MAX_RECONNECTS: u8 = 5;
+const LIVE_HEALTHY_AFTER: Duration = Duration::from_secs(60);
+/// How long the route waits for its first frame before it starts streaming
+/// anyway. Playback must begin immediately; the pump reports a silent line.
+const LIVE_PREROLL_TIMEOUT: Duration = Duration::from_millis(800);
+/// Lines primed by the play-url command are reused for this long.
+const LIVE_LINES_TTL: Duration = Duration::from_secs(90);
+/// Frames kept for a client that stops reading (about 21 ms each, so roughly
+/// thirteen seconds). The oldest frame goes first to hold the live edge.
+const LIVE_BUFFER_FRAMES: usize = 600;
+
+fn live_room_id(file: &str) -> Option<i64> {
+    file.strip_suffix(".aac")?
+        .parse::<i64>()
+        .ok()
+        .filter(|room| *room > 0)
+}
+
+async fn open_live_upstream(
+    app: &tauri::AppHandle,
+    client: &Client,
+    room_id: i64,
+    attempt: u8,
+    primed: Option<Vec<String>>,
+) -> Result<(LiveUpstream, u16), (String, Option<u16>)> {
+    let mut urls = match primed {
+        Some(urls) if !urls.is_empty() => urls,
+        _ => {
+            let provider = app.state::<super::providers::bilibili::BilibiliProvider>();
+            provider
+                .live_audio_urls(room_id)
+                .await
+                .map_err(|error| (error.to_string(), None))?
+        }
+    };
+    // Each attempt starts on a different CDN host so a dead line is not retried
+    // before the healthy ones are reached.
+    if !urls.is_empty() {
+        let shift = attempt as usize % urls.len();
+        urls.rotate_left(shift);
+    }
+    let mut last = String::from("直播音频暂不可用");
+    let mut last_status: Option<u16> = None;
+    for url in urls {
+        let request = client
+            .get(&url)
+            .header(header::USER_AGENT, MEDIA_USER_AGENT)
+            .header(header::REFERER, "https://live.bilibili.com/")
+            .header(header::ACCEPT, "*/*");
+        match tokio::time::timeout(LIVE_LINE_OPEN_TIMEOUT, request.send()).await {
+            Ok(Ok(response)) if response.status().is_success() => {
+                let status = response.status().as_u16();
+                return Ok((Box::pin(response.bytes_stream()), status));
+            }
+            Ok(Ok(response)) => {
+                last_status = Some(response.status().as_u16());
+                last = format!("直播线路不可用（HTTP {}）", response.status().as_u16());
+            }
+            Ok(Err(error)) => last = format!("直播线路连接失败：{error}"),
+            Err(_) => last = "直播线路响应超时".to_owned(),
+        }
+    }
+    Err((last, last_status))
+}
+
+/// Bounded, drop-oldest queue between the upstream pump and the player.
+///
+/// The pump has to keep draining the FLV connection while the platform player
+/// has its own buffer full. Stopping the read is what let the CDN line go idle
+/// and die, and the player was left waiting on a route that never spoke again.
+struct LiveAudioBuffer {
+    frames: std::sync::Mutex<VecDeque<axum::body::Bytes>>,
+    error: std::sync::Mutex<Option<String>>,
+    finished: AtomicBool,
+    detached: AtomicBool,
+    dropped: std::sync::atomic::AtomicU64,
+    pushed: std::sync::atomic::AtomicU64,
+    /// ADTS bytes queued for the player, and bytes the player actually read.
+    bytes_pushed: std::sync::atomic::AtomicU64,
+    bytes_consumed: std::sync::atomic::AtomicU64,
+    /// Last upstream HTTP status seen by the pump, for the exported record.
+    last_http: std::sync::Mutex<Option<u16>>,
+    /// One route reports once: the pump failure or the client closing the body.
+    recorded: AtomicBool,
+}
+
+impl LiveAudioBuffer {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            frames: std::sync::Mutex::new(VecDeque::new()),
+            error: std::sync::Mutex::new(None),
+            finished: AtomicBool::new(false),
+            detached: AtomicBool::new(false),
+            dropped: std::sync::atomic::AtomicU64::new(0),
+            pushed: std::sync::atomic::AtomicU64::new(0),
+            bytes_pushed: std::sync::atomic::AtomicU64::new(0),
+            bytes_consumed: std::sync::atomic::AtomicU64::new(0),
+            last_http: std::sync::Mutex::new(None),
+            recorded: AtomicBool::new(false),
+        })
+    }
+    fn push(&self, frame: Vec<u8>) {
+        let mut frames = self.frames.lock().unwrap();
+        while frames.len() >= LIVE_BUFFER_FRAMES {
+            frames.pop_front();
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+        self.bytes_pushed
+            .fetch_add(frame.len() as u64, Ordering::Relaxed);
+        frames.push_back(axum::body::Bytes::from(frame));
+        self.pushed.fetch_add(1, Ordering::Relaxed);
+    }
+    fn pop(&self) -> Option<axum::body::Bytes> {
+        let frame = self.frames.lock().unwrap().pop_front();
+        if let Some(frame) = &frame {
+            self.bytes_consumed
+                .fetch_add(frame.len() as u64, Ordering::Relaxed);
+        }
+        frame
+    }
+    fn is_empty(&self) -> bool {
+        self.frames.lock().unwrap().is_empty()
+    }
+    fn finished(&self) -> bool {
+        self.finished.load(Ordering::SeqCst)
+    }
+    fn finish(&self, message: String) {
+        *self.error.lock().unwrap() = Some(message);
+        self.finished.store(true, Ordering::SeqCst);
+    }
+    fn take_error(&self) -> Option<String> {
+        self.error.lock().unwrap().take()
+    }
+    fn detached(&self) -> bool {
+        self.detached.load(Ordering::SeqCst)
+    }
+    fn detach(&self) {
+        self.detached.store(true, Ordering::SeqCst);
+    }
+    fn dropped(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+    /// Frames produced at all: zero means the room never delivered audio.
+    fn pushed(&self) -> u64 {
+        self.pushed.load(Ordering::Relaxed)
+    }
+    fn bytes_pushed(&self) -> u64 {
+        self.bytes_pushed.load(Ordering::Relaxed)
+    }
+    fn bytes_consumed(&self) -> u64 {
+        self.bytes_consumed.load(Ordering::Relaxed)
+    }
+    fn set_last_http(&self, status: Option<u16>) {
+        *self.last_http.lock().unwrap() = status;
+    }
+    fn last_http(&self) -> Option<u16> {
+        *self.last_http.lock().unwrap()
+    }
+}
+
+/// Writes one route's outcome into the exported diagnostics journal.
+///
+/// This runs in the proxy task, not in the WebView, so it survives a suspended
+/// page: `bytes` is what the player actually read, and the outcome/code pair
+/// separates "the room gave us nothing" from "we served audio the player never
+/// took".
+fn record_live_route(
+    app: &tauri::AppHandle,
+    room_id: i64,
+    buffer: &LiveAudioBuffer,
+) {
+    use crate::infrastructure::diagnostics::{Area, Diagnostics, Input, Outcome, Step};
+    if buffer.recorded.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let Some(journal) = app.try_state::<Diagnostics>() else {
+        return;
+    };
+    let pushed = buffer.bytes_pushed();
+    let consumed = buffer.bytes_consumed();
+    let mut input = Input::new(
+        &Uuid::new_v4().to_string(),
+        Area::Playback,
+        Step::MediaProxy,
+        if consumed > 0 {
+            Outcome::Succeeded
+        } else {
+            Outcome::Failed
+        },
+    );
+    input.bytes = Some(consumed);
+    input.http = buffer.last_http();
+    if pushed == 0 {
+        input.code = Some("live_no_data".to_owned());
+    } else if consumed == 0 {
+        // The route produced audio and the client never read a byte of it.
+        input.code = Some("audio_stalled".to_owned());
+    }
+    journal.record(None, input);
+    eprintln!(
+        "[live] room={room_id} route closed: pushed={pushed} bytes, consumed={consumed} bytes"
+    );
+}
+
+/// How long one upstream read may wait.
+///
+/// A line that accepts the request and then sends nothing must be abandoned on
+/// the frame deadline; waiting on the (much longer) idle timeout kept a silent
+/// route open for 25 seconds while the player sat on an empty response.
+fn next_chunk_wait(connection_frames: u64, last_frame: Instant) -> Duration {
+    // A fresh line gets a short leash: silence there means no audio at all,
+    // while a line that already played gets the longer window.
+    let window = if connection_frames == 0 {
+        LIVE_FIRST_FRAME_TIMEOUT
+    } else {
+        LIVE_FRAME_TIMEOUT
+    };
+    window
+        .saturating_sub(last_frame.elapsed())
+        .max(Duration::from_millis(100))
+        .min(LIVE_IDLE_TIMEOUT)
+}
+
+/// Keeps pulling the line, demultiplexing it and refilling the buffer for as
+/// long as the response is alive.
+async fn pump_live_audio(
+    app: tauri::AppHandle,
+    client: Client,
+    room_id: i64,
+    buffer: Arc<LiveAudioBuffer>,
+    primed: Option<Vec<String>>,
+) {
+    let mut failures = 0u8;
+    let mut attempt = 0u8;
+    let mut silent_connections = 0u8;
+    let mut primed = primed;
+    let started = Instant::now();
+    loop {
+        if buffer.detached() {
+            return;
+        }
+        // A hang anywhere in the upstream chain must still end the body: the
+        // player can only recover from a route that stops, not from silence.
+        if buffer.pushed() == 0 && started.elapsed() >= LIVE_NO_DATA_BUDGET {
+            record_live_route(&app, room_id, &buffer);
+            buffer.finish("直播暂无声音（线路没有数据）".to_owned());
+            return;
+        }
+        // Primed lines are only trusted once: a line that failed must be
+        // re-resolved, because the signed URL may have expired.
+        let upstream =
+            open_live_upstream(&app, &client, room_id, attempt, primed.take()).await;
+        let mut upstream = match upstream {
+            Ok((stream, status)) => {
+                buffer.set_last_http(Some(status));
+                stream
+            }
+            Err((message, status)) => {
+                buffer.set_last_http(status);
+                failures += 1;
+                if failures > LIVE_MAX_RECONNECTS {
+                    record_live_route(&app, room_id, &buffer);
+                    buffer.finish(message);
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(400 * failures as u64)).await;
+                attempt = attempt.wrapping_add(1);
+                continue;
+            }
+        };
+        attempt = attempt.wrapping_add(1);
+        let mut demuxer = FlvAacDemuxer::new();
+        let mut last_frame = Instant::now();
+        let connected = Instant::now();
+        let mut connection_frames = 0u64;
+        loop {
+            if buffer.detached() {
+                return;
+            }
+            // The read itself carries the frame deadline: a connection that
+            // delivers nothing must not outlive its window.
+            let wait = next_chunk_wait(connection_frames, last_frame);
+            match tokio::time::timeout(wait, upstream.next()).await {
+                Ok(Some(Ok(chunk))) => match demuxer.push(&chunk) {
+                    Ok(frames) => {
+                        if !frames.is_empty() {
+                            last_frame = Instant::now();
+                            connection_frames += frames.len() as u64;
+                            for frame in frames {
+                                buffer.push(frame);
+                            }
+                        }
+                    }
+                    // A broken container is treated like a dropped connection.
+                    Err(_) => break,
+                },
+                // Dropped connection, upstream error, or a silent line.
+                _ => break,
+            }
+        }
+        if connection_frames == 0 {
+            silent_connections += 1;
+            // Two silent lines in a row, and nothing has ever played: this is a
+            // room without usable audio, not a slow start.
+            if buffer.pushed() == 0 && silent_connections >= LIVE_SILENT_ATTEMPTS {
+                record_live_route(&app, room_id, &buffer);
+                buffer.finish("直播暂无声音（线路没有数据）".to_owned());
+                return;
+            }
+        }
+        if connected.elapsed() >= LIVE_HEALTHY_AFTER {
+            failures = 0;
+        }
+        failures += 1;
+        if failures > LIVE_MAX_RECONNECTS {
+            record_live_route(&app, room_id, &buffer);
+            buffer.finish("直播音频已中断".to_owned());
+            return;
+        }
+        // A live edge exists only forward, so a new FLV starts from scratch.
+        tokio::time::sleep(Duration::from_millis(400 * failures as u64)).await;
+    }
+}
+
+fn live_body_stream(
+    buffer: Arc<LiveAudioBuffer>,
+) -> Pin<Box<dyn futures_util::Stream<Item = Result<axum::body::Bytes, std::io::Error>> + Send>> {
+    Box::pin(futures_util::stream::unfold(buffer, |buffer| async move {
+        loop {
+            if let Some(frame) = buffer.pop() {
+                return Some((Ok(frame), buffer));
+            }
+            if buffer.finished() {
+                return match buffer.take_error() {
+                    Some(message) => Some((Err(std::io::Error::other(message)), buffer)),
+                    None => None,
+                };
+            }
+            tokio::time::sleep(Duration::from_millis(120)).await;
+        }
+    }))
+}
+
+/// The response body plus the buffer it reads, so a closed connection stops the
+/// pump instead of leaving it pulling the room forever.
+struct LiveBodyStream {
+    buffer: Arc<LiveAudioBuffer>,
+    app: Option<tauri::AppHandle>,
+    room_id: i64,
+    inner:
+        Pin<Box<dyn futures_util::Stream<Item = Result<axum::body::Bytes, std::io::Error>> + Send>>,
+}
+
+impl futures_util::Stream for LiveBodyStream {
+    type Item = Result<axum::body::Bytes, std::io::Error>;
+    fn poll_next(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        self.inner.as_mut().poll_next(cx)
+    }
+}
+
+impl Drop for LiveBodyStream {
+    fn drop(&mut self) {
+        self.buffer.detach();
+        if let Some(app) = &self.app {
+            record_live_route(app, self.room_id, &self.buffer);
+        }
+        let dropped = self.buffer.dropped();
+        if dropped > 0 {
+            eprintln!("[live] closed a route that dropped {dropped} frames behind a slow client");
+        }
+    }
+}
+
+async fn proxy_live_audio(
+    State(state): State<ProxyState>,
+    Path((token, file)): Path<(String, String)>,
+) -> Response<Body> {
+    if token != state.access_token {
+        return status_response(StatusCode::NOT_FOUND);
+    }
+    let Some(room_id) = live_room_id(&file) else {
+        return status_response(StatusCode::BAD_REQUEST);
+    };
+    let Some(app) = state.app.clone() else {
+        return status_response(StatusCode::SERVICE_UNAVAILABLE);
+    };
+    let client = state.client.read().await.clone();
+    let primed = {
+        let mut lines = state.live_lines.lock().await;
+        lines
+            .get_mut(&room_id)
+            .filter(|primed| primed.at.elapsed() < LIVE_LINES_TTL)
+            .and_then(PrimedLiveLines::take_urls)
+    };
+    let buffer = LiveAudioBuffer::new();
+    let _pump = tauri::async_runtime::spawn(pump_live_audio(
+        app.clone(),
+        client,
+        room_id,
+        buffer.clone(),
+        primed,
+    ));
+    // Playback starts immediately: wait for the first frame only briefly. A
+    // route that dies inside the window still fails fast; a route that is slow
+    // keeps streaming and reports a silent line through the body.
+    let deadline = Instant::now() + LIVE_PREROLL_TIMEOUT;
+    while buffer.is_empty() {
+        if buffer.finished() {
+            let message = buffer
+                .take_error()
+                .unwrap_or_else(|| "直播音频暂不可用".to_owned());
+            eprintln!("[live] room={room_id} unavailable: {message}");
+            record_live_route(&app, room_id, &buffer);
+            buffer.detach();
+            return status_response(StatusCode::BAD_GATEWAY);
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let body = LiveBodyStream {
+        buffer: buffer.clone(),
+        app: Some(app),
+        room_id,
+        inner: live_body_stream(buffer),
+    };
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "audio/aac")
+        .header(header::CACHE_CONTROL, "no-store")
+        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+        .body(Body::from_stream(body))
+        .unwrap_or_else(|_| status_response(StatusCode::INTERNAL_SERVER_ERROR))
+}
+
+/// Live HLS: `index.m3u8` plus one request per finite TS segment.
+///
+/// The playlist request owns the pump for its room, so a player that stops
+/// polling also stops the CDN download after `LIVE_HLS_IDLE_LIMIT`.
+async fn proxy_live_hls(
+    State(state): State<ProxyState>,
+    Path((token, room, file)): Path<(String, String, String)>,
+) -> Response<Body> {
+    if token != state.access_token {
+        return status_response(StatusCode::NOT_FOUND);
+    }
+    let Some(room_id) = room.parse::<i64>().ok().filter(|value| *value > 0) else {
+        return status_response(StatusCode::BAD_REQUEST);
+    };
+    let Some(app) = state.app.clone() else {
+        return status_response(StatusCode::SERVICE_UNAVAILABLE);
+    };
+    let hls = {
+        let mut rooms = state.live_hls.lock().unwrap();
+        rooms
+            .entry(room_id)
+            .or_insert_with(LiveHlsRoom::new)
+            .clone()
+    };
+    hls.touch();
+    if file == "index.m3u8" {
+        if hls.finished() {
+            hls.restart();
+        }
+        if hls.begin_pump() {
+            let client = state.client.read().await.clone();
+            let primed = {
+                let mut lines = state.live_lines.lock().await;
+                lines
+                    .get_mut(&room_id)
+                    .filter(|primed| primed.at.elapsed() < LIVE_LINES_TTL)
+                    .and_then(PrimedLiveLines::take_urls)
+            };
+            tauri::async_runtime::spawn(pump_live_hls(
+                app.clone(),
+                client,
+                room_id,
+                hls.clone(),
+                primed,
+            ));
+        }
+        // The player asks for the playlist first: hold the response until the
+        // first segment exists so it never sees an empty window.
+        let deadline = Instant::now() + Duration::from_secs(6);
+        loop {
+            if let Some(playlist) = hls.playlist() {
+                record_live_hls(&app, room_id, &hls);
+                return Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")
+                    .header(header::CACHE_CONTROL, "no-store")
+                    .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                    .body(Body::from(playlist))
+                    .unwrap_or_else(|_| status_response(StatusCode::INTERNAL_SERVER_ERROR));
+            }
+            if hls.finished() {
+                let message = hls
+                    .error()
+                    .unwrap_or_else(|| "直播音频暂不可用".to_owned());
+                eprintln!("[live] room={room_id} hls unavailable: {message}");
+                return status_response(StatusCode::BAD_GATEWAY);
+            }
+            if Instant::now() >= deadline {
+                eprintln!("[live] room={room_id} hls playlist timeout");
+                return status_response(StatusCode::GATEWAY_TIMEOUT);
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    }
+    let Some(sequence) = file
+        .strip_suffix(".ts")
+        .and_then(|value| value.parse::<u64>().ok())
+    else {
+        return status_response(StatusCode::BAD_REQUEST);
+    };
+    match hls.segment(sequence) {
+        Some(segment) => Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "video/mp2t")
+            .header(header::CONTENT_LENGTH, segment.data.len())
+            .header(header::CACHE_CONTROL, "no-store")
+            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+            .body(Body::from(segment.data.clone()))
+            .unwrap_or_else(|_| status_response(StatusCode::INTERNAL_SERVER_ERROR)),
+        None => status_response(StatusCode::NOT_FOUND),
+    }
+}
+
+/// Writes one live route's outcome into the exported journal.
+fn record_live_hls(app: &tauri::AppHandle, room_id: i64, room: &LiveHlsRoom) {
+    use crate::infrastructure::diagnostics::{Area, Diagnostics, Input, Outcome, Step};
+    if !room.mark_reported() {
+        return;
+    }
+    let Some(journal) = app.try_state::<Diagnostics>() else {
+        return;
+    };
+    let published = room.bytes_published();
+    let mut input = Input::new(
+        &Uuid::new_v4().to_string(),
+        Area::Playback,
+        Step::MediaProxy,
+        if room.has_segments() {
+            Outcome::Succeeded
+        } else {
+            Outcome::Failed
+        },
+    );
+    input.bytes = Some(published);
+    if !room.has_segments() {
+        input.code = Some("live_no_data".to_owned());
+    }
+    journal.record(None, input);
+    eprintln!("[live] room={room_id} hls reported: {published} bytes published");
+}
+
+/// Pulls one room's FLV line and publishes HLS segments until it ends or idles.
+async fn pump_live_hls(
+    app: tauri::AppHandle,
+    client: Client,
+    room_id: i64,
+    room: Arc<LiveHlsRoom>,
+    primed: Option<Vec<String>>,
+) {
+    let mut failures = 0u8;
+    let mut attempt = 0u8;
+    let mut silent_connections = 0u8;
+    let mut primed = primed;
+    let started = Instant::now();
+    loop {
+        if room.idle_for() > LIVE_HLS_IDLE_LIMIT {
+            room.end_pump();
+            return;
+        }
+        if !room.published() && started.elapsed() >= LIVE_NO_DATA_BUDGET {
+            record_live_hls(&app, room_id, &room);
+            room.finish("直播暂无声音（线路没有数据）".to_owned());
+            return;
+        }
+        let upstream = open_live_upstream(&app, &client, room_id, attempt, primed.take()).await;
+        let mut upstream = match upstream {
+            Ok((stream, _status)) => stream,
+            Err((message, _status)) => {
+                failures += 1;
+                if failures > LIVE_MAX_RECONNECTS {
+                    record_live_hls(&app, room_id, &room);
+                    room.finish(message);
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(400 * failures as u64)).await;
+                attempt = attempt.wrapping_add(1);
+                continue;
+            }
+        };
+        attempt = attempt.wrapping_add(1);
+        let mut demuxer = FlvAacDemuxer::new();
+        let mut last_frame = Instant::now();
+        let connected = Instant::now();
+        let mut connection_frames = 0u64;
+        loop {
+            if room.idle_for() > LIVE_HLS_IDLE_LIMIT {
+                room.end_pump();
+                return;
+            }
+            let wait = next_chunk_wait(connection_frames, last_frame);
+            match tokio::time::timeout(wait, upstream.next()).await {
+                Ok(Some(Ok(chunk))) => match demuxer.push(&chunk) {
+                    Ok(frames) => {
+                        if let Some(config) = demuxer.config() {
+                            room.set_sample_rate(config.sample_rate());
+                        }
+                        if !frames.is_empty() {
+                            last_frame = Instant::now();
+                            connection_frames += frames.len() as u64;
+                            for frame in frames {
+                                room.push_frame(frame);
+                            }
+                        }
+                    }
+                    // A broken container is treated like a dropped connection.
+                    Err(_) => break,
+                },
+                // Dropped connection, upstream error, or a silent line.
+                _ => break,
+            }
+        }
+        if connection_frames == 0 {
+            silent_connections += 1;
+            if !room.published() && silent_connections >= LIVE_SILENT_ATTEMPTS {
+                record_live_hls(&app, room_id, &room);
+                room.finish("直播暂无声音（线路没有数据）".to_owned());
+                return;
+            }
+        }
+        if connected.elapsed() >= LIVE_HEALTHY_AFTER {
+            failures = 0;
+        }
+        failures += 1;
+        if failures > LIVE_MAX_RECONNECTS {
+            record_live_hls(&app, room_id, &room);
+            room.finish("直播音频已中断".to_owned());
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(400 * failures as u64)).await;
     }
 }
 
@@ -3198,6 +3945,105 @@ mod tests {
             eprintln!("browser media probe ready for 60 seconds");
             tokio::time::sleep(std::time::Duration::from_secs(60)).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod live_route_tests {
+    use super::*;
+    use futures_util::StreamExt;
+
+    #[test]
+    fn a_silent_upstream_is_abandoned_on_the_frame_deadline() {
+        // A fresh line that sends nothing at all is dropped after four seconds,
+        // not after the twenty-five second idle timeout.
+        let fresh = next_chunk_wait(0, Instant::now());
+        assert!(fresh <= LIVE_FIRST_FRAME_TIMEOUT);
+        assert!(fresh > LIVE_FIRST_FRAME_TIMEOUT - Duration::from_millis(200));
+        // The wait shrinks with the remaining window and never spins.
+        assert_eq!(
+            next_chunk_wait(0, Instant::now() - Duration::from_millis(3_900)),
+            Duration::from_millis(100)
+        );
+        assert_eq!(
+            next_chunk_wait(0, Instant::now() - Duration::from_secs(60)),
+            Duration::from_millis(100)
+        );
+        // A line that already played keeps its longer window.
+        let playing = next_chunk_wait(8, Instant::now() - Duration::from_secs(3));
+        assert!(playing > LIVE_FRAME_TIMEOUT - Duration::from_secs(4));
+        assert!(playing <= LIVE_FRAME_TIMEOUT - Duration::from_secs(2));
+        assert!(playing < LIVE_IDLE_TIMEOUT);
+    }
+
+    #[test]
+    fn primed_lines_are_handed_to_one_route_only() {
+        // A retry after a dead line must re-resolve instead of reusing it: the
+        // same stale URL kept a whole live session silent for the whole TTL.
+        let mut primed = PrimedLiveLines {
+            urls: vec!["https://a.example/live/one?token=1".to_owned()],
+            at: Instant::now(),
+            used: false,
+        };
+        assert_eq!(
+            primed.take_urls(),
+            Some(vec!["https://a.example/live/one?token=1".to_owned()])
+        );
+        assert_eq!(primed.take_urls(), None);
+    }
+
+    #[test]
+    fn a_silent_room_ends_its_route_before_the_player_gives_up() {
+        // The Android player reports "no data" after two eight second windows;
+        // the proxy has to stop streaming silence before that.
+        assert!(LIVE_NO_DATA_BUDGET > LIVE_FIRST_FRAME_TIMEOUT);
+        assert!(LIVE_NO_DATA_BUDGET < Duration::from_secs(16));
+        // A hanging CDN response is bounded like a silent line.
+        assert_eq!(LIVE_LINE_OPEN_TIMEOUT, LIVE_FIRST_FRAME_TIMEOUT);
+    }
+
+    #[tokio::test]
+    async fn the_frame_buffer_drops_the_oldest_frames_to_hold_the_live_edge() {
+        let buffer = LiveAudioBuffer::new();
+        for index in 0..LIVE_BUFFER_FRAMES + 4 {
+            buffer.push(vec![index as u8]);
+        }
+        assert_eq!(buffer.dropped(), 4);
+        assert_eq!(buffer.pop().map(|bytes| bytes[0]), Some(4));
+    }
+
+    #[tokio::test]
+    async fn a_finished_route_delivers_its_frames_then_the_failure() {
+        let buffer = LiveAudioBuffer::new();
+        buffer.push(vec![1, 2, 3]);
+        buffer.finish("直播音频已中断".to_owned());
+        let mut stream = live_body_stream(buffer);
+        assert_eq!(stream.next().await.unwrap().unwrap().len(), 3);
+        assert_eq!(
+            stream.next().await.unwrap().unwrap_err().to_string(),
+            "直播音频已中断"
+        );
+        assert!(stream.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn an_empty_route_that_failed_reports_it_instead_of_streaming_silence() {
+        let buffer = LiveAudioBuffer::new();
+        buffer.finish("直播还未开始".to_owned());
+        let mut stream = live_body_stream(buffer);
+        assert_eq!(
+            stream.next().await.unwrap().unwrap_err().to_string(),
+            "直播还未开始"
+        );
+        assert!(stream.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_detached_route_is_visible_to_the_pump() {
+        let buffer = LiveAudioBuffer::new();
+        assert!(!buffer.detached());
+        buffer.detach();
+        assert!(buffer.detached());
     }
 }
 

@@ -628,13 +628,7 @@ html[data-layout="large"],html[data-layout="large"] body,html[data-layout="large
 [data-layout="large"] .action-menu-panel.list-sort-menu { width:330px;max-height:calc(100dvh - 24px); }
 [data-layout="large"] .list-sort-menu>button[role="menuitemradio"] { min-height:var(--large-target);font-size:1rem; }
 [data-layout="large"] .list-sort-menu>button[role="menuitemradio"]>small { font-size:.8rem; }
-.large-settings-common .update-settings { display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:16px;align-items:center; }
-.large-settings-common .update-settings .update-status { font-size:calc(15px * var(--large-scale)); }
-.large-settings-common .update-settings button { min-height:44px;padding:10px 18px;border:1px solid var(--line);border-radius:12px;color:var(--ink);background:var(--panel);font:inherit; }
-.large-settings-common .update-settings { padding:22px;grid-template-columns:28px minmax(0,1fr) auto; }
-.large-settings-common .update-settings strong { font-size:1.15rem; }
-.large-settings-common .update-settings small { font-size:.9rem; }
-.large-settings-common .update-settings > div:nth-child(2) { gap:8px; }
+.large-settings-common .large-version { align-self:center;padding:0 4px;color:var(--muted);font-size:calc(15px * var(--large-scale)); }
 
 .large-settings-common :is(.system-title-lyrics-setting,.loudness-setting) { display:grid;grid-template-columns:28px minmax(0,1fr) auto;gap:16px;align-items:center;padding:22px; }
 .large-settings-common :is(.system-title-lyrics-setting,.loudness-setting) strong { font-size:1.15rem; }

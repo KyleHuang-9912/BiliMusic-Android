@@ -1,5 +1,6 @@
 import { reportVideoIssue, videoDiagnosticTrace, videoSourceIssue, type VideoDiagnosticTrace } from './videoDiagnostics'
 import { memo, useEffect, useRef, useState } from 'react'
+import { RotateCw } from 'lucide-react'
 import { playbackClock, usePlayerStore } from '../player/playerStore'
 import { createBufferedFrameWatch, synchronizeVideo } from './videoSync'
 import { VideoStartup } from './VideoStartup'
@@ -8,6 +9,7 @@ import { isAndroid, isLargeScreen, needsDecodedFrameBeforeVideoSeek } from '../.
 import type { Track } from '../../domain/track'
 import { CopyPlaybackDiagnostics, PlaybackErrorText } from '../player/PlaybackError'
 import { playbackIssue, type PlaybackIssue } from '../player/playbackIssue'
+import type { ReconnectProgress } from '../player/playbackReconnect'
 
 const waitForCompositor = isAndroid && isLargeScreen
 const startupAlignment = { waitForDecodedFrame: needsDecodedFrameBeforeVideoSeek }
@@ -26,6 +28,7 @@ export const SyncedVideo = memo(function SyncedVideo({ src, poster, track, codec
   const videoUrl = useLegacyAvc ? `${src}?legacy_avc=1` : src
   const visible = frame?.src === videoUrl && frame.attempt === retry
   const [recovering, setRecovering] = useState(false)
+  const [recoverProgress, setRecoverProgress] = useState<ReconnectProgress | null>(null)
   const reloadRef = useRef(onReload)
   reloadRef.current = onReload
   const recovery = useRef<ReturnType<typeof createVideoRecovery> | null>(null)
@@ -37,7 +40,8 @@ export const SyncedVideo = memo(function SyncedVideo({ src, poster, track, codec
       },
       restart: () => setRetry(value => value + 1),
       busy: setRecovering,
-      failed: cause => setError(videoSourceIssue(cause)),
+      progress: setRecoverProgress,
+      failed: cause => setError(current => cause ? videoSourceIssue(cause) : current),
     })
     recovery.current = controller
     return () => { controller.dispose(); recovery.current = null }
@@ -190,7 +194,7 @@ export const SyncedVideo = memo(function SyncedVideo({ src, poster, track, codec
         <CopyPlaybackDiagnostics issue={slowIssue} track={track} codecs={codecs}/></>}
     </VideoStartup>}
     {active && error && <div className="video-error" role="alert">
-      {recovering ? <span>正在重新连接视频…</span> : <PlaybackErrorText issue={error}/>}
+      {recovering ? <span className="reconnect-status"><RotateCw size={13} className="spin"/><span>正在重新连接视频…{recoverProgress ? `（${recoverProgress.attempt}/${recoverProgress.total}）` : ''}</span></span> : <PlaybackErrorText issue={error}/>}
       <div className="playback-issue-actions"><button disabled={recovering} onClick={() => { void recovery.current?.recover(true) }}>重新加载</button>
         <CopyPlaybackDiagnostics issue={error} track={track} codecs={codecs}/></div>
     </div>}

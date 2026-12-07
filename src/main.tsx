@@ -67,6 +67,7 @@ import './styles/downloads.css'
 import './styles/mobile-pages.css'
 
 import './styles/media-features.css'
+import './styles/live.css'
 
 import './styles/queue.css'
 import './styles/playlist-import.css'

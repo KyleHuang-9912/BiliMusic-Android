@@ -91,6 +91,7 @@ export function LyricsView({ open = true, duplicatePreview, chapters, fullscreen
   const [editing, setEditing] = useState<Track | null>(null)
   const [replacingVideo, setReplacingVideo] = useState<Track | null>(null)
   const current = usePlayerStore((state) => state.current)
+  const live = usePlayerStore((state) => state.live)
   const bvid = current?.source.provider === 'bilibili' ? current.source.bvid : ''
   const videoDetail = useSourceTitleMetadata(current)
   const season = videoDetail?.season || current?.sourceTitleContext?.season
@@ -551,6 +552,19 @@ export function LyricsView({ open = true, duplicatePreview, chapters, fullscreen
   }
 
   if (!current) return <section ref={panel} className="lyrics-view" inert={!open || inert}><button type="button" className="lyrics-close" {...closeDrag} aria-label={duplicatePreview ? "返回查重" : "收起歌词"}><ChevronDown /></button><div className="lyrics-empty"><h2>尚未播放</h2><p>选择歌曲后，这里会显示歌词。</p></div></section>
+
+  // A live room has no lyrics: show the stream card instead of an empty page.
+  if (live) return <section ref={panel} className="lyrics-view lyrics-live" inert={!open || inert}>
+    <button type="button" className="lyrics-close" {...closeDrag} aria-label="收起直播"><ChevronDown /></button>
+    <div className="lyrics-live-body">
+      <div className="lyrics-live-cover"><Artwork src={live.cover} adaptAspect/></div>
+      <span className="eyebrow coral">LIVE · 直播中</span>
+      <h2 className="lyrics-live-title">{live.title || live.uname}</h2>
+      <p className="lyrics-live-host">{live.uname}</p>
+      <p className="lyrics-live-note">只播放直播声音，不加载视频画面。</p>
+      <button type="button" className="lyrics-live-stop" onClick={() => void usePlayerStore.getState().stopLive()}>结束直播</button>
+    </div>
+  </section>
 
   const subtitleLabel = subtitles.lines && !subtitles.choice?.ai ? 'B 站字幕' : 'AI 字幕'
   const supplementControl = !subtitles.lines && supplementModes.length > 1 && <button type="button" className="lyrics-supplement-toggle" data-enabled={supplementMode !== 'off' || undefined}

@@ -1,10 +1,11 @@
 {
   "name": "bilimusic-desktop",
   "private": true,
-  "version": "0.4.5",
+  "version": "1.0.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "version:bump": "node scripts/local-build.mjs",
     "build": "tsc --noEmit && vite build",
     "test": "node --test tests/*.test.mjs",
     "test:rust": "node scripts/rust-test.mjs",

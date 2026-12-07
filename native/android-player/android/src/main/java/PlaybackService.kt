@@ -42,6 +42,16 @@ class PlaybackService : MediaSessionService() {
         private const val MEDIA_BUTTON_RESUME = "app.bilimusic.player.RESUME_FROM_MEDIA_BUTTON"
         private const val CHANNEL = "bilimusic-playback"
         private const val NOTIFICATION = 1001
+        /**
+         * How long a live route may deliver no audio before it is reopened. The
+         * proxy answers quickly now, so a silent live stream is a broken line
+         * rather than a slow start.
+         */
+        private const val LIVE_NO_DATA_LIMIT_MS = 8_000L
+        /** A live stream that was audible and then stops is a buffering drop. */
+        private const val LIVE_STALL_LIMIT_MS = 20_000L
+        /** A repeated tap on the same room inside this window keeps the live player. */
+        private const val LIVE_DUPLICATE_LOAD_MS = 2_000L
 
         internal fun restartPausedFromMediaButton(context: Context) {
             if (pausedPlayback == null || resolveListener == null) return
@@ -110,13 +120,15 @@ class PlaybackService : MediaSessionService() {
     private fun diagnostic(step: String, outcome: String, code: String? = null) {
         val profile = listeningProfile ?: return
         val session = diagnosticAccount ?: return
+        val live = id.startsWith("live:")
         val track = id.split(':', limit = 3)
-        if (track.size != 3 || track[0] != "bilibili") return
+        if (!live && (track.size != 3 || track[0] != "bilibili")) return
         val event = JSONObject().put("operation", diagnosticId).put("area", "playback")
             .put("step", step).put("outcome", outcome).put("engine", "android-media-player")
             .put("elapsedMs", SystemClock.elapsedRealtime() - diagnosticStarted)
-            .put("bvid", track[1]).put("cid", track[2].toLongOrNull())
             .put("code", code).put("initialCode", initialErrorCode)
+        // Live ids are not BVIDs, so only the steps and timing are recorded.
+        if (!live) event.put("bvid", track[1]).put("cid", track[2].toLongOrNull())
         runCatching {
             resolveListener?.invoke(0, JSONObject().put("kind", "diagnostic")
                 .put("profile", profile).put("accountSession", session).put("event", event))
@@ -138,6 +150,20 @@ class PlaybackService : MediaSessionService() {
     private val systemQueue = SystemPlaybackQueue()
     private var nativeTrack: JSONObject? = null
     private var nativeRequest = 0L
+    /** Live rooms stream through the local audio-only proxy: no seek, no resolver. */
+    private var liveStream = false
+    private var liveUrl: String? = null
+    private var liveReopens = 0
+    /** When the current live route was handed to MediaPlayer, for duplicate taps. */
+    private var liveLoadAt = 0L
+    /** A reopened live route whose outcome has not been reported yet. */
+    private var liveRecoveryPending = false
+    /** Whether the current live route has produced audible position at all. */
+    private var liveAudioStarted = false
+    /** Start of the current "no audio yet" window for a live route. */
+    private var liveWatchStart = 0L
+    /** Reopens spent on a route that never produced sound. */
+    private var liveNoDataReopens = 0
     private val lyricRequests = PlaybackLyricRequests()
     private var playbackLyricsAccount = ""
     private var resolvingNative = false
@@ -350,7 +376,43 @@ class PlaybackService : MediaSessionService() {
         initialErrorCode = null
     }
 
+    private fun openLiveStream(): Boolean {
+        val media = player ?: return false
+        val url = liveUrl ?: return false
+        if (liveReopens >= 3) return false
+        liveReopens++
+        liveRecoveryPending = true
+        liveAudioStarted = false
+        liveWatchStart = SystemClock.elapsedRealtime()
+        return try {
+            diagnostic("recovery", "started", "live_reopen")
+            media.reset()
+            prepared = false
+            seeking = false
+            status = "buffering"
+            error = null
+            requestedStartPosition = 0.0
+            lastPosition = 0.0
+            lastDuration = 0.0
+            bindMedia(media, 0.0, null)
+            media.setDataSource(mediaPlayerSource(url))
+            media.prepareAsync()
+            resetPlaybackWatchdog()
+            // The replacement route must keep being watched: a line that never
+            // prepares would otherwise leave the player buffering forever.
+            handler.removeCallbacks(ticker)
+            handler.post(ticker)
+            publish()
+            true
+        } catch (_: Exception) {
+            liveRecoveryPending = false
+            false
+        }
+    }
     private fun recover(compatibleAudio: Boolean = false, mediaServerDied: Boolean = false): Boolean {
+        // A live stream has no BVID: reopening the proxy route is the only
+        // recovery. Asking the shared resolver would reject the track.
+        if (liveStream) return openLiveStream()
         val track = nativeTrack ?: return false
         if (resolveListener == null) return false
         // A fresh player may have retried the same cached bytes after the first server death.
@@ -368,6 +430,8 @@ class PlaybackService : MediaSessionService() {
 
     private fun savePosition(force: Boolean = false) {
         val account = listeningAccount ?: return
+        // Live listening is not a resumable position.
+        if (liveStream) return
         val media = player ?: return
         if (!prepared || seeking || id.isEmpty()) return
         val now = SystemClock.elapsedRealtime()
@@ -450,21 +514,59 @@ class PlaybackService : MediaSessionService() {
     private fun resetPlaybackWatchdog() { mediaAdvancedAt = SystemClock.elapsedRealtime(); watchdogPosition = -1 }
     private val ticker = object : Runnable {
         override fun run() {
-            if (expireSleepIfNeeded()) return
-            if (status == "playing" || status == "buffering") {
-                val position = if (prepared && !seeking) runCatching { player?.currentPosition ?: -1 }.getOrDefault(-1) else -1
-                if (position >= 0 && watchdogPosition >= 0 && position > watchdogPosition + 10) mediaAdvancedAt = SystemClock.elapsedRealtime()
-                watchdogPosition = position
-                if (SystemClock.elapsedRealtime() - mediaAdvancedAt >= 12_000) { if (!recover()) fail("音频缓冲超时，请重试", "audio_stalled"); return }
+            try {
+                if (expireSleepIfNeeded()) return
+                if (status == "playing" || status == "buffering") {
+                    val position = if (prepared && !seeking) runCatching { player?.currentPosition ?: -1 }.getOrDefault(-1) else -1
+                    if (position >= 0 && watchdogPosition >= 0 && position > watchdogPosition + 10) mediaAdvancedAt = SystemClock.elapsedRealtime()
+                    if (position > 0 && !liveAudioStarted) {
+                        liveAudioStarted = true
+                        // A real clock means the decoder produced sound. The record
+                        // separates "the player never played" from "it played but
+                        // was inaudible" when a live session is reported silent.
+                        if (liveStream) {
+                            android.util.Log.i("BiliMusicPlayback", "live first position=${position}ms")
+                            diagnostic("decode", "succeeded")
+                        }
+                    }
+                    watchdogPosition = position
+                    // Two different live failures: a route that never produced sound
+                    // (no data) and a stream that played and then stalled (buffering).
+                    // Prepared audio is data: a route that reaches the player must not
+                    // be reopened because its clock has not advanced yet.
+                    if (liveStream && !liveAudioStarted && !prepared &&
+                        SystemClock.elapsedRealtime() - liveWatchStart >= LIVE_NO_DATA_LIMIT_MS
+                    ) {
+                        if (liveNoDataReopens >= 1 || !openLiveStream()) {
+                            fail("直播暂无声音（线路没有数据）", "live_no_data")
+                        } else {
+                            liveNoDataReopens++
+                        }
+                        return
+                    }
+                    val stallLimit = if (liveStream) LIVE_STALL_LIMIT_MS else 12_000L
+                    if (SystemClock.elapsedRealtime() - mediaAdvancedAt >= stallLimit) {
+                        if (!recover()) fail(if (liveStream) "直播缓冲中断，请重试" else "音频缓冲超时，请重试", "audio_stalled")
+                        return
+                    }
+                }
+                if (status == "playing") savePosition()
+                if (status == "playing" && prepared && !seeking && sourceCandidate == null && lastPosition + 0.001 >= upgradeAfterPosition) {
+                    val url = pendingUpgradeUrl
+                    pendingUpgradeUrl = null
+                    if (url != null) switchSource(url, id) { /* Keep the initial stream if preparation fails. */ }
+                }
+                if (mediaLyric() != displayedLyric) { updateMetadata();publish() } else publish(false)
+                if (status == "playing" || status == "buffering") handler.postDelayed(this, 500)
+            } finally {
+                // A reopened live route must keep its watchdog: returning after a
+                // reopen left a silent live route buffering forever with no error
+                // and no retry. On-demand recovery keeps its own timeout instead.
+                if (liveStream && (status == "playing" || status == "buffering")) {
+                    handler.removeCallbacks(this)
+                    handler.postDelayed(this, 500)
+                }
             }
-            if (status == "playing") savePosition()
-            if (status == "playing" && prepared && !seeking && sourceCandidate == null && lastPosition + 0.001 >= upgradeAfterPosition) {
-                val url = pendingUpgradeUrl
-                pendingUpgradeUrl = null
-                if (url != null) switchSource(url, id) { /* Keep the initial stream if preparation fails. */ }
-            }
-            if (mediaLyric() != displayedLyric) { updateMetadata();publish() } else publish(false)
-            if (status == "playing" || status == "buffering") handler.postDelayed(this, 500)
         }
     }
     private val unplugged = object : BroadcastReceiver() {
@@ -614,6 +716,21 @@ class PlaybackService : MediaSessionService() {
     }
 
     private fun load(intent: Intent, waitingForFocus: Boolean = false) {
+        // A second tap on the same room must not release the player that just
+        // started: the replacement request never prepared, leaving the service
+        // buffering with no audio at all.
+        val incomingId = intent.getStringExtra("id") ?: ""
+        val incomingUrl = intent.getStringExtra("url")
+        if (incomingId.startsWith("live:") && incomingId == id && incomingUrl == liveUrl &&
+            player != null && (status == "playing" || status == "buffering") &&
+            !intent.getBooleanExtra("nativeRecovery", false) &&
+            SystemClock.elapsedRealtime() - liveLoadAt < LIVE_DUPLICATE_LOAD_MS
+        ) {
+            android.util.Log.i("BiliMusicPlayback", "ignored duplicate live load id=$id")
+            diagnostic("start", "skipped", "duplicate_live_load")
+            nativeRequest = resolutionRequests.incrementAndGet(); resolvingNative = false
+            return
+        }
         // Keep the transition wake lock until MediaPlayer has prepared and sought.
         nativeRequest = resolutionRequests.incrementAndGet(); resolvingNative = false
         if (!intent.getBooleanExtra("nativeRecovery", false)) resetRecovery()
@@ -643,6 +760,15 @@ class PlaybackService : MediaSessionService() {
         playbackLyricsAccount = queue.accountSession
         handler.removeCallbacks(ticker); player?.release(); player = null; prepared = false
         id = intent.getStringExtra("id") ?: ""; title = intent.getStringExtra("title").orEmpty().ifBlank { "BiliMusic" }
+        // Live ids are "live:<room>" and always carry the local audio proxy url.
+        liveStream = id.startsWith("live:") || intent.getBooleanExtra("live", false)
+        liveUrl = intent.getStringExtra("url")
+        liveLoadAt = SystemClock.elapsedRealtime()
+        liveReopens = 0
+        liveNoDataReopens = 0
+        liveRecoveryPending = false
+        liveAudioStarted = false
+        liveWatchStart = SystemClock.elapsedRealtime()
         if (!FloatingLyricsOverlay.hasTimeline(id, lyricSession())) FloatingLyricsOverlay.setTimeline(JSONObject())
         queue.observe(id)
         diagnostic("start", "started")
@@ -688,9 +814,16 @@ class PlaybackService : MediaSessionService() {
             media.setOnPreparedListener {
                 if (player !== it) return@setOnPreparedListener
                 diagnostic("media-ready", "succeeded")
+                android.util.Log.i("BiliMusicPlayback", "prepared id=$id live=$liveStream duration=${it.duration}")
                 prepared = true
-                lastDuration = it.duration / 1000.0
-                val position = runCatching { playbackStartPosition(initialPosition,lastDuration,resumePolicy) }.getOrElse {
+                // The stall window starts when audio is actually ready: the live
+                // route answers after its first AAC frame, which can take seconds.
+                resetPlaybackWatchdog()
+                // A live stream usually reports no usable duration; start at the edge.
+                lastDuration = if (liveStream) 0.0 else it.duration / 1000.0
+                val position = if (liveStream) 0.0 else runCatching {
+                    playbackStartPosition(initialPosition, lastDuration, resumePolicy)
+                }.getOrElse {
                     prepared = false; fail(it.message ?: "无法读取视频总时长", "duration_unavailable"); return@setOnPreparedListener
                 }
                 transitionWakeLock?.let { lock -> if (lock.isHeld) lock.release() }; transitionWakeLock = null
@@ -718,6 +851,11 @@ class PlaybackService : MediaSessionService() {
             }
             media.setOnCompletionListener {
                 if (player !== it) return@setOnCompletionListener
+                // A live body ends when the upstream line drops; reopen the route.
+                if (liveStream) {
+                    if (!openLiveStream()) fail("直播声音中断，请重试", "audio_stalled")
+                    return@setOnCompletionListener
+                }
                 didFinishTrack = true; savePosition(force = true)
                 accountListening(true)
                 if (!expireSleepIfNeeded()) advance(1, ended = true)
@@ -820,7 +958,8 @@ class PlaybackService : MediaSessionService() {
     private fun fail(message: String, code: String) {
         android.util.Log.w("BiliMusicPlayback", "failed: $code")
         diagnostic(if (resolvingNative) "source" else if (prepared) "control" else "start", "failed", code)
-        if (recoveryAttempted && !diagnosticPlaying) diagnostic("recovery", "failed", code)
+        if ((recoveryAttempted || liveRecoveryPending) && !diagnosticPlaying) diagnostic("recovery", "failed", code)
+        liveRecoveryPending = false
         cancelResolution()
         pendingUpgradeUrl = null; cancelSourceSwitch()
         accountListening(true)
@@ -830,6 +969,7 @@ class PlaybackService : MediaSessionService() {
     }
     private fun pause() {
         if (!focusResume.pending) cancelResolution()
+        liveRecoveryPending = false
         savePosition(force = true)
         accountListening(true)
         if (prepared && player?.isPlaying == true) player?.pause()
@@ -877,6 +1017,18 @@ class PlaybackService : MediaSessionService() {
             return false
         }
         status = "playing"
+        // A live stream that started proves the route is healthy again: the
+        // no-data window is spent and both reopen budgets start over.
+        if (liveStream) {
+            liveReopens = 0
+            liveNoDataReopens = 0
+            liveAudioStarted = true
+            liveWatchStart = SystemClock.elapsedRealtime()
+            if (liveRecoveryPending) {
+                liveRecoveryPending = false
+                diagnostic("recovery", "succeeded")
+            }
+        }
         if (!diagnosticPlaying) {
             diagnosticPlaying = true
             diagnostic("start", "succeeded")

@@ -39,7 +39,10 @@ button:focus-visible, input:focus-visible { outline: 2px solid var(--cyan); outl
 .app-shell[data-resizing-sidebar],.app-shell[data-resizing-sidebar] * { cursor:col-resize!important;user-select:none; }
 .rail, .library-panel, .queue-drawer { border-right: 1px solid var(--line); background: rgba(7, 16, 25, .92); }
 .rail { grid-row: 1; display: flex; flex-direction: column; align-items: center; padding: 22px 0 18px; z-index: 2; }
-.brand-mark { display: grid; place-items: center; width: 42px; height: 42px; color: var(--coral); background: rgba(255,115,88,.1); border-radius: 13px; }
+.brand-mark { display: grid; place-items: center; width: 42px; height: 42px; color: var(--coral); background: transparent; border-radius: 13px; transition: transform 160ms cubic-bezier(.22,1,.36,1); }
+.brand-mark img { display: block; width: 32px; height: 32px; border-radius: 9px; }
+.brand-mark:hover { transform: scale(1.06); }
+.brand-mark:active { transform: scale(.94); }
 .rail-nav { display: flex; flex: 1; flex-direction: column; gap: 6px; padding-top: 24px; }
 .rail-button, .profile-button, .history-buttons button, .avatar, .more-button, .dock-controls button, .dock-tools button { border: 0; background: transparent; cursor: pointer; }
 .rail-button { display: grid; place-items: center; width: 42px; height: 42px; color: #768592; border-radius: 12px; transition: color 150ms ease, background 150ms ease, box-shadow 150ms ease; }
@@ -244,6 +247,16 @@ button:focus-visible, input:focus-visible { outline: 2px solid var(--cyan); outl
 .playback-issue-text small{font-size:.85em;color:var(--muted);line-height:1.35}
 .playback-error .playback-issue-text small,.playback-issue-toast .playback-issue-text small{color:inherit}
 .playback-issue-actions{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px}
+/* Automatic reconnection is a status, not a failure: keep it calmer than the error banner. */
+.playback-error.reconnecting{background:color-mix(in srgb,var(--cyan) 9%,#101f2b);border-color:color-mix(in srgb,var(--cyan) 42%,transparent);color:var(--ink);box-shadow:0 10px 26px #00000038}
+.playback-error.reconnecting button{border:1px solid color-mix(in srgb,var(--cyan) 34%,transparent);border-radius:8px;color:var(--cyan);background:color-mix(in srgb,var(--cyan) 8%,transparent);min-height:30px;padding:3px 12px;transition:background 140ms ease,border-color 140ms ease,transform 140ms cubic-bezier(.22,1,.36,1)}
+.playback-error.reconnecting button:hover{background:color-mix(in srgb,var(--cyan) 15%,transparent);border-color:color-mix(in srgb,var(--cyan) 52%,transparent)}
+.playback-error.reconnecting button:active{transform:scale(.95)}
+.reconnect-status{display:inline-flex;align-items:center;gap:8px;min-width:0;font-variant-numeric:tabular-nums}
+.reconnect-status > svg{flex:none;color:var(--cyan)}
+.reconnect-status > span{overflow-wrap:anywhere}
+:root[data-theme="light"] .playback-error.reconnecting{background:#eff9fb;border-color:rgba(8,125,145,.3);color:#0f4b57;box-shadow:0 10px 26px rgba(15,75,87,.12)}
+@media (prefers-reduced-motion: reduce){.reconnect-status > svg.spin{animation:none}}
 .playback-issue-toast{max-width:calc(100% - 36px);font-size:12px;z-index:5}
 .playback-issue-toast button{padding:6px 8px;border:1px solid var(--line);border-radius:6px;background:var(--panel);color:var(--ink);cursor:pointer}
 button:disabled{cursor:default;opacity:.45}

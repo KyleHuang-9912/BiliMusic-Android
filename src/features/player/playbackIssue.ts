@@ -24,6 +24,7 @@ const codes = new Set([
   'source_timeout', 'source_unavailable', 'invalid_source', 'audio_stalled', 'video_stalled',
   'audio_focus_denied', 'audio_prepare_failed', 'duration_unavailable', 'autoplay_blocked',
   'provider_error', 'database_error', 'invalid_input', 'offline_unavailable', 'source_expired', 'track_missing', 'cid_mismatch', 'proxy_unavailable',
+  'live_no_data',
 ])
 const systemCode = /^(?:android_media:-?\d{1,10}:-?\d{1,10}|ios_media:(?:NSURLErrorDomain|NSOSStatusErrorDomain|NSPOSIXErrorDomain|AVFoundationErrorDomain|CoreMediaErrorDomain|other):-?\d{1,16}|ohos_media:-?\d{1,16}|html_media:[1-4])$/
 
@@ -34,7 +35,12 @@ export function playbackIssue(stage: PlaybackStage, cause: unknown, fallback: st
     typeof cause.message === 'string' ? cause.message : ''
   const biliStatus = raw.match(/^Bilibili 接口返回错误 (-?\d{1,8}):/)?.[1]
   const httpStatus = raw.match(/\bHTTP\s+([345]\d{2})\b/i)?.[1]
-  const code = biliStatus ? `bili_api:${biliStatus}` : httpStatus ? `http:${httpStatus}` : knownCode
+  // The backend also reports the HTTP status of a failed request, which is how
+  // a 412 from a live endpoint becomes visible in the exported log.
+  const reportedStatus = cause && typeof cause === 'object' && 'httpStatus' in cause &&
+    typeof (cause as { httpStatus?: unknown }).httpStatus === 'number'
+    ? String((cause as { httpStatus: number }).httpStatus) : undefined
+  const code = biliStatus ? `bili_api:${biliStatus}` : (httpStatus ?? reportedStatus) ? `http:${httpStatus ?? reportedStatus}` : knownCode
   const message = commandErrorMessage(cause, fallback)
   if (knownCode === 'account_changed' || knownCode === 'profile_unavailable' || /播放账号已变更/.test(message)) stage = 'account'
   else if (knownCode === 'audio_stalled') stage = 'audio-buffer'

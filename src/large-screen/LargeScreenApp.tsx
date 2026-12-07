@@ -1,13 +1,12 @@
 import { dispatchBack } from '../shared/overlayStack'
 import { usePageMotion } from '../shared/pageMotion'
-import { useUpdateStore } from '../services/updates'
 import { useVisibilityRules } from '../services/contentVisibility'
 import { accountQueryKey } from '../services/queryKeys'
 import { CopyPlaybackDiagnostics, PlaybackErrorText } from '../features/player/PlaybackError'
 import { LargeDownloadDialogHost } from './DownloadDialog'
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { AlertCircle, ArrowLeft, Cloud, Download, Heart, Home, Library, ListMusic, Play, Search, Settings, Trash2 } from 'lucide-react'
+import { ArrowLeft, Download, Heart, Home, Library, ListMusic, Play, Search, Settings, Trash2, UserRound } from 'lucide-react'
 import type { Track } from '../domain/track'
 import { Artwork } from '../shared/Artwork'
 import { captureBookmark, restoreView, type FocusBookmark } from './navigation'
@@ -15,7 +14,6 @@ import { LargeKeyboardBar, dismissLargeKeyboard } from './keyboard'
 import { commandErrorMessage, listPlaylists, listRecentTracks, saveLibraryTrack, toggleStoredFavorite } from '../services/desktopApi'
 import { accountEpoch } from '../services/accountScope'
 import { hydrateVisibleTracks } from '../features/sync/librarySync'
-import { useSyncAttention } from '../services/syncAttention'
 import { startPlaybackOnLaunch, usePlayerStore } from '../features/player/playerStore'
 import { connectMediaSession } from '../features/player/mediaSession'
 import { controlMobileAudio } from '../features/player/mobileAudio'
@@ -35,7 +33,6 @@ import { currentDisplayVersion } from '../shared/version'
 type ReturnPoint = { route: Route; scroll: number; focus?: FocusBookmark }
 export function LargeScreenApp() {
   useVisibilityRules()
-  const updateAvailable = useUpdateStore(s => s.result?.status === 'available')
   const [filters, setFilters] = useState<Record<string, string>>({}), [searchKind, setSearchKind] = useState<'video' | 'creator'>('video')
   const [route, setRoute] = useState<Route>({ kind: 'home' }), [tab, setTab] = useState<LibraryTab>('playlists'), [query, setQuery] = useState('')
   const history = useRef<ReturnPoint[]>([]), main = useRef<HTMLElement>(null), restore = useRef<ReturnPoint | undefined>(undefined), initialFocus = useRef(false)
@@ -48,7 +45,7 @@ export function LargeScreenApp() {
   const current = usePlayerStore(s => s.current), queue = usePlayerStore(s => s.queue)
   const playbackError = usePlayerStore(s => s.error)
   const playbackFailed = usePlayerStore(s => s.status === 'error')
-  const attention = useSyncAttention(s => s.library || s.statistics), [message, setMessage] = useState(''), [actionError, setActionError] = useState('')
+  const [message, setMessage] = useState(''), [actionError, setActionError] = useState('')
   const client = useQueryClient(), toggling = useRef(false)
   const navigate = useCallback((next: Route) => {
     const shell = main.current?.closest<HTMLElement>('.large-shell')
@@ -111,9 +108,9 @@ export function LargeScreenApp() {
   const filterState: [string, (value: string) => void] = [filters[filterKey] || '', value => setFilters(previous => ({ ...previous, [filterKey]: value }))]
   const active = ['playlist', 'folder', 'collection', 'creator'].includes(route.kind) ? 'library' : route.kind
   return <div onSubmitCapture={dismissLargeKeyboard} className={`large-shell${route.kind === 'player' ? ' player-open' : route.kind === 'home' ? ' home-open' : ''}`}>
-    <nav className="large-nav" aria-label="主导航"><button className="large-brand" aria-label="BiliMusic首页" onClick={() => navigate({ kind: 'home' })}><img src="/app-icon.png" alt=""/><span>BiliMusic</span></button><div className="large-nav-items">{([{ kind: 'home', title: '首页', Icon: Home }, { kind: 'library', title: '音乐库', Icon: Library }, { kind: 'search', title: '搜索', Icon: Search }, { kind: 'offline', title: '离线', Icon: Download }, { kind: 'settings', title: '设置', Icon: Settings }] as const).map(({ kind, title, Icon }) => <button data-focus={`nav-${kind}`} key={kind} aria-current={active === kind ? 'page' : undefined} onClick={() => { if (route.kind !== kind) navigate({ kind }) }}><Icon/><span>{title}</span>{kind === 'settings' && updateAvailable && !attention && <span className="update-nav-dot" aria-label="有新版本"/>}{kind === 'settings' && attention && <AlertCircle className="large-attention" aria-label="同步需要处理"/>}</button>)}</div><small className="large-version">{currentDisplayVersion}</small></nav>
+    <nav className="large-nav" aria-label="主导航"><button className="large-brand" aria-label="BiliMusic首页" onClick={() => navigate({ kind: 'home' })}><img src="/app-icon.png" alt=""/><span>BiliMusic</span></button><div className="large-nav-items">{([{ kind: 'home', title: '首页', Icon: Home }, { kind: 'library', title: '音乐库', Icon: Library }, { kind: 'search', title: '搜索', Icon: Search }, { kind: 'offline', title: '离线', Icon: Download }, { kind: 'settings', title: '设置', Icon: Settings }] as const).map(({ kind, title, Icon }) => <button data-focus={`nav-${kind}`} key={kind} aria-current={active === kind ? 'page' : undefined} onClick={() => { if (route.kind !== kind) navigate({ kind }) }}><Icon/><span>{title}</span></button>)}</div><small className="large-version">{currentDisplayVersion}</small></nav>
     <main ref={main} className="large-main" aria-label="内容区">
-      {route.kind !== 'player' && <div className="large-topbar"><button className="large-icon" aria-label="返回上一页" disabled={route.kind === 'home' && !history.current.length} onClick={() => back()}><ArrowLeft/></button><button className={attention ? 'large-sync attention' : 'large-sync'} onClick={() => navigate({ kind: 'settings' })}>{attention ? <AlertCircle/> : <Cloud/>}<span>{attention ? '同步待处理' : '账号与同步'}</span></button></div>}
+      {route.kind !== 'player' && <div className="large-topbar"><button className="large-icon" aria-label="返回上一页" disabled={route.kind === 'home' && !history.current.length} onClick={() => back()}><ArrowLeft/></button><button className="large-sync" onClick={() => navigate({ kind: 'settings' })}><UserRound/><span>账号</span></button></div>}
       {route.kind === 'home' && <LargeHome navigate={navigate} onMore={showMenu}/>}
       {route.kind === 'library' && <LargeLibrary filterState={filterState} tab={tab} setTab={setTab} navigate={navigate}/>}
       {route.kind === 'folder' && <LargeLibrary filterState={filterState} key={route.id} tab={tab} setTab={setTab} navigate={navigate} folder={route}/>}

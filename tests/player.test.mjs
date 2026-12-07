@@ -51,6 +51,8 @@ function setup(snapshot) {
 }
 const track = id => ({ id, source: { provider: 'bilibili', bvid: 'BVTEST00001', cid: Number(id), page: 1 }, title: id, durationSeconds: 120, liked: false })
 const deferred = () => { let resolve; const promise = new Promise(done => { resolve = done }); return { promise, resolve } }
+// Lets an async retry chain (and the mocked timer callback that starts it) settle.
+const flushMicrotasks = async (turns = 8) => { for (let turn = 0; turn < turns; turn++) await new Promise(setImmediate) }
 
 test('progress updates coalesce full queue serialization before storage, with immediate queue and exit flushes', t => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
@@ -412,7 +414,8 @@ test('queue drops move contiguous video groups and restrict parts to their own r
   assert.equal(store.getState().current.id, '2')
 })
 
-test('transient playback connection errors retry once with a fresh source', async () => {
+test('transient playback connection errors reconnect automatically with a fresh source', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
   const { store, audio } = setup()
   const refreshes = []
   globalThis.testApi.resolve = async (value, refresh) => {
@@ -421,10 +424,36 @@ test('transient playback connection errors retry once with a fresh source', asyn
     return `local://${value.id}`
   }
   await store.getState().play(track('1'), 27)
-  await new Promise(setImmediate)
+  assert.deepEqual(refreshes, [false])
+  // The retry is scheduled a moment later instead of hammering the server.
+  assert.equal(store.getState().reconnect?.phase, 'waiting')
+  assert.equal(store.getState().error, null)
+  t.mock.timers.tick(1000)
+  await flushMicrotasks()
   assert.deepEqual(refreshes, [false, true])
   assert.equal(audio[0].plays, 1)
   assert.equal(audio[0].currentTime, 27)
+  assert.equal(store.getState().reconnect, null)
+})
+
+test('reconnection gives up after its budget and leaves an actionable error', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { store } = setup()
+  const refreshes = []
+  globalThis.testApi.resolve = async (value, refresh) => {
+    refreshes.push(refresh)
+    throw new Error('Could not connect to the server')
+  }
+  await store.getState().play(track('1'))
+  for (let attempt = 0; attempt < 5; attempt++) {
+    t.mock.timers.tick(5000)
+    await flushMicrotasks()
+  }
+  // One attempt for the initial resolve plus four scheduled retries.
+  assert.equal(refreshes.length, 5)
+  assert.equal(store.getState().status, 'error')
+  assert.match(store.getState().error.message, /自动重连未成功/)
+  assert.equal(store.getState().reconnect, null)
 })
 
 test('playback rate changes in place and carries to the next song', async () => {
@@ -592,10 +621,12 @@ test('pausing during metadata preparation cancels the pending automatic start', 
  assert.equal(audio[0].plays,0);assert.equal(store.getState().status,'paused');listeners.pagehide()
 })
 
-test('retrying automatic source resolution retains the duration policy', async () => {
+test('retrying automatic source resolution retains the duration policy', async t => {
+ t.mock.timers.enable({ apis: ['setTimeout'] })
  const {store,audio,listeners}=setup();store.getState().setResumeThreshold(600);testApi.positions.set('1',85);testApi.mediaDuration=120
  let calls=0;testApi.plan=async()=>{if(++calls===1)throw new Error('Network error');return {url:'local://1'}}
- await store.getState().play({...track('1'),durationSeconds:1800});await new Promise(setImmediate)
+ await store.getState().play({...track('1'),durationSeconds:1800})
+ t.mock.timers.tick(1000);await flushMicrotasks()
  assert.equal(calls,2);assert.equal(audio[0].currentTime,0);listeners.pagehide()
 })
 

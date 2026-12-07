@@ -4,28 +4,24 @@ import { accountQueryKey, accountQueryFilter, resetAccountQueries } from '../ser
 import { useEffect, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { QRCodeSVG } from 'qrcode.react'
-import { Cloud, HardDrive, LogOut, Moon, QrCode, Sun, UserRound } from 'lucide-react'
+import { HardDrive, LogOut, Moon, QrCode, Sun, UserRound } from 'lucide-react'
 import { commandErrorMessage, generateLoginQr, getAccountProfile, inDesktopShell, logoutBilibili, pollLoginQr } from '../services/desktopApi'
 import type { QrLogin } from '../domain/account'
 import { resetPlayerForAccount } from '../features/player/playerStore'
 import { DiagnosticsSettings } from '../features/settings/DiagnosticsSettings'
-import { UpdateSettings } from '../features/settings/UpdateSettings'
 import { ResumeSettings } from '../features/settings/ResumeSettings'
 import { PlaybackCacheSettings } from '../features/settings/PlaybackCacheSettings'
-import { SyncSettings } from '../features/sync/SyncSettings'
 import { useThemeStore } from '../services/theme'
-import { useSyncAttention } from '../services/syncAttention'
+import { currentDisplayVersion } from '../shared/version'
 import { LargeDialog } from './LargeDialog'
 import { Failure } from './Library'
 
 export function LargeSettings() {
   const theme = useThemeStore(s => s.theme), setTheme = useThemeStore(s => s.setTheme)
-  const attention = useSyncAttention(s => s.library || s.statistics)
   const [size, setSize] = useState(() => Number(localStorage.getItem('large-ui-size')) || 1)
   const [lyrics, setLyrics] = useState(() => Number(localStorage.getItem('large-lyrics-size')) || 1)
   const [awake, setAwake] = useState(() => localStorage.getItem('large-keep-awake') === 'true')
-  return <><LargeAccount/><div className="large-settings-common"><UpdateSettings/><DiagnosticsSettings large/></div>
-    <details className="large-disclosure" open={attention ? true : undefined}><summary><Cloud/><span><strong>云同步</strong><small>{attention || '在不同设备间同步音乐库与听歌记录'}</small></span></summary><SyncSettings embedded/></details>
+  return <><LargeAccount/><div className="large-settings-common"><span className="large-version">版本 {currentDisplayVersion}</span><DiagnosticsSettings large/></div>
     <div className="large-settings-common"><ResumeSettings/><LoudnessSettings/><SystemTitleLyricsSettings/></div>
     <details className="large-disclosure"><summary><HardDrive/><span><strong>播放缓存</strong><small>容量与已用空间</small></span></summary><PlaybackCacheSettings embedded/></details>
     <section className="large-setting-section large-surface"><h2>外观与显示</h2><div className="large-setting-row"><span>主题</span><div className="large-options"><button aria-pressed={theme === 'light'} onClick={() => setTheme('light')}><Sun/>明亮</button><button aria-pressed={theme === 'dark'} onClick={() => setTheme('dark')}><Moon/>深色</button></div></div>

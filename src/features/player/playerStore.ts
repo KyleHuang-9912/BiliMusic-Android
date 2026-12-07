@@ -31,14 +31,18 @@ import { moveQueueTracks, reorderQueueTracks, type QueueReorderScope } from './q
 import { replaceSeasonEntry } from './seasonQueue'
 import { isExpiredPlaybackSource, isConnectionError } from '../../services/userErrors'
 import { playbackDiagnosticStep, playbackIssue, type PlaybackIssue } from './playbackIssue'
+import { createReconnectScheduler, playbackReconnectDelays, type ReconnectProgress } from './playbackReconnect'
 import { demoTracks } from '../library/demoTracks'
 import { createDesktopSleepTimer, noSleep, type SleepState } from './desktopSleepTimer'
+import { livePlayUrl } from '../../services/live'
 
 export type PlaybackStatus = 'idle' | 'resolving' | 'buffering' | 'playing' | 'paused' | 'error'
 export const playbackRates = [0.75, 1, 1.25, 1.5, 1.75, 2] as const
 export type RepeatMode = 'off' | 'all' | 'one'
+/** A live room currently playing through the audio-only proxy. */
+export type LiveSession = { roomId: number; uid: number; uname: string; title: string; cover?: string }
 export type QueueSource = { origin?: 'linked-favorite'; offlineOnly?: boolean; visibilityManaged?: boolean; entryOrder?:string[]; entryOrigins?: Record<string, VisibilityOrigin[]>; creatorKeyword?: string; creatorMid?: number; creatorPage?: number; creatorTotal?: number; kind: 'video' | 'season'; title: string; collectionRef?: string }
-type PlayerState = { queueBase?: Track[]; queueOrigins?: Record<string,VisibilityOrigin[]>; shuffleState?: ShuffleState; queueSource?: QueueSource; queueFeedback?: { serial: number; title?: string }; sleep: SleepState; current: Track | null; queue: Track[]; status: PlaybackStatus; error: PlaybackIssue | null; queueOpen: boolean; queueReversed: boolean; reverseQueue: () => void; progressSeconds: number; durationSeconds: number; volume: number; rate: number; resumeThresholdSeconds: ResumeThreshold; setResumeThreshold: (threshold: ResumeThreshold) => void; setRate: (rate: number) => Promise<void>; shuffled: boolean; repeatMode: RepeatMode; play: (track: Track, startAt?: number, refreshing?: boolean, checkpointAt?: number, originPlayback?: boolean, expired?: ReadonlySet<string>) => Promise<void>; playAll: (tracks: Track[]) => Promise<void>; playFromList: (tracks: Track[], trackId: string, source?: QueueSource, startAt?: number, resumeCheckpoint?: boolean) => Promise<void>; enqueue: (tracks: Track[]) => void; removeFromQueue: (id: string) => void; removeQueueRows: (ids: string[]) => void; moveQueueRows: (ids: string[], direction: -1 | 1, byVideo: boolean) => void; reorderQueueRows: (sourceIds: string[], targetIds: string[], position: 'before' | 'after', scope: QueueReorderScope) => void; clearQueue: () => void; moveInQueue: (id: string, direction: -1 | 1) => void; toggle: () => Promise<void>; toggleQueue: () => void; next: (fromEnded?: boolean) => Promise<void>; previous: () => Promise<void>; seek: (seconds: number) => void; setVolume: (volume: number) => void; toggleShuffle: () => void; cycleRepeat: () => void; cyclePlaybackMode: () => void; updateTrack: (track: Track) => void }
+type PlayerState = { queueBase?: Track[]; queueOrigins?: Record<string,VisibilityOrigin[]>; shuffleState?: ShuffleState; queueSource?: QueueSource; queueFeedback?: { serial: number; title?: string }; sleep: SleepState; current: Track | null; queue: Track[]; status: PlaybackStatus; error: PlaybackIssue | null; reconnect: ReconnectProgress | null; live: LiveSession | null; queueOpen: boolean; queueReversed: boolean; reverseQueue: () => void; progressSeconds: number; durationSeconds: number; volume: number; rate: number; resumeThresholdSeconds: ResumeThreshold; setResumeThreshold: (threshold: ResumeThreshold) => void; setRate: (rate: number) => Promise<void>; shuffled: boolean; repeatMode: RepeatMode; play: (track: Track, startAt?: number, refreshing?: boolean, checkpointAt?: number, originPlayback?: boolean, expired?: ReadonlySet<string>) => Promise<void>; playLive: (room: LiveSession) => Promise<void>; stopLive: () => Promise<void>; playAll: (tracks: Track[]) => Promise<void>; playFromList: (tracks: Track[], trackId: string, source?: QueueSource, startAt?: number, resumeCheckpoint?: boolean) => Promise<void>; enqueue: (tracks: Track[]) => void; removeFromQueue: (id: string) => void; removeQueueRows: (ids: string[]) => void; moveQueueRows: (ids: string[], direction: -1 | 1, byVideo: boolean) => void; reorderQueueRows: (sourceIds: string[], targetIds: string[], position: 'before' | 'after', scope: QueueReorderScope) => void; clearQueue: () => void; moveInQueue: (id: string, direction: -1 | 1) => void; toggle: () => Promise<void>; toggleQueue: () => void; next: (fromEnded?: boolean) => Promise<void>; previous: () => Promise<void>; seek: (seconds: number) => void; setVolume: (volume: number) => void; toggleShuffle: () => void; cycleRepeat: () => void; cyclePlaybackMode: () => void; updateTrack: (track: Track) => void }
 
 let shuffleDeck = new ShuffleDeck()
 const shuffleItems = (tracks: Track[]) => tracks.map(track => ({ id:track.id, artist:track.artist ?? '', bvid:track.source.bvid }))
@@ -95,7 +99,10 @@ let loadedTrackId: string | null = null
 let androidDetachedPosition: { request: number; trackId: string; seconds: number } | undefined
 let queueIntent = 0
 let loadedCollectionRef: string | undefined
-let recoveryAttempted = false
+let reconnecting = false
+let reconnectFailure: PlaybackIssue | undefined
+let playFailureSerial = 0
+let playbackHealthyTimer: ReturnType<typeof setTimeout> | undefined
 let accountResetting = false
 let accountReset: Promise<void> | undefined
 let queueFeedbackSerial = 0
@@ -104,7 +111,7 @@ let positionWrite = Promise.resolve()
 let positionScope: Promise<string | undefined> = Promise.resolve(undefined)
 let lastPositionWrite = 0
 function savePosition(track: Track | null, position: number, duration: number) {
-  if (!track || isMobile || initialPositionPending) return
+  if (!track || isMobile || initialPositionPending || usePlayerStore.getState().live) return
   const scope = positionScope
   const observedAt = Date.now()
   const reference = loadedCollectionRef
@@ -121,18 +128,173 @@ function switchCollectionContext(reference?: string) {
   if (!isMobile && reference) flushPosition()
 }
 
+const reconnectExhaustedMessage = '网络连接中断，自动重连未成功，请检查网络后重试'
+
+const reconnect = createReconnectScheduler({
+  attempt: () => restartPlaybackAfterDrop(),
+  onProgress: progress => {
+    // Only a pending retry is worth a banner: exhaustion falls back to the
+    // regular error surface, which offers a manual retry.
+    const next = progress.phase === 'waiting' || progress.phase === 'connecting' ? progress : null
+    if (usePlayerStore.getState().reconnect !== next) usePlayerStore.setState({ reconnect: next })
+  },
+  onExhausted: () => {
+    reconnecting = false
+    const issue = reconnectFailure ?? playbackIssue('audio-playback', null, '')
+    usePlayerStore.setState({ status: 'error', error: { ...issue, message: reconnectExhaustedMessage } })
+  },
+})
+
+function clearHealthyTimer() {
+  clearTimeout(playbackHealthyTimer)
+  playbackHealthyTimer = undefined
+}
+
+function markPlaybackHealthy() {
+  clearHealthyTimer()
+  reconnecting = false
+  if (reconnect.remaining() < playbackReconnectDelays.length) reconnect.markHealthy()
+}
+
+// Only a few seconds of real playback prove the line is back; a one-off
+// package that arrives right after a retry must not refresh the budget.
+function confirmPlaybackHealthy() {
+  if (reconnect.remaining() === playbackReconnectDelays.length || playbackHealthyTimer) return
+  playbackHealthyTimer = setTimeout(() => {
+    playbackHealthyTimer = undefined
+    if (usePlayerStore.getState().status === 'playing') markPlaybackHealthy()
+  }, 4000)
+}
+
+async function restartPlaybackAfterDrop() {
+  const state = usePlayerStore.getState()
+  if (state.live || liveSessionOf(state.current)) return restartLiveAfterDrop()
+  const track = state.current
+  if (!track) return false
+  const position = state.status === 'resolving' || initialPositionPending ? requestedStartAt :
+    usablePlaybackPosition(state.progressSeconds, state.durationSeconds)
+  const serial = playFailureSerial
+  try {
+    await state.play(track, position, true)
+  } catch {
+    return false
+  }
+  // A new song, account switch or user action owns playback now.
+  if (usePlayerStore.getState().current?.id !== track.id) return false
+  return serial === playFailureSerial && usePlayerStore.getState().status !== 'error'
+}
+
+/** A live body ends when the upstream line drops; reconnect the proxy route. */
+async function restartLiveAfterDrop() {
+  const state = usePlayerStore.getState()
+  const session = state.live ?? liveSessionOf(state.current)
+  const track = state.current
+  if (!session || !track) return false
+  try {
+    const { url } = await livePlayUrl(session.roomId, isMobile)
+    if (usePlayerStore.getState().current?.id !== track.id) return false
+    if (isMobile) {
+      loadedTrackId = track.id
+      await playMobileAudio(track, url, 0, state.volume, true, undefined, state.rate, false, undefined, undefined, 0)
+    } else {
+      const element = playerAudio()
+      element.src = url
+      element.playbackRate = state.rate
+      loadedTrackId = track.id
+      await element.play()
+    }
+    return true
+  } catch {
+    return false
+  }
+}
+
 function recoverPlayback(error: unknown) {
   const state = usePlayerStore.getState()
-  const message=typeof error === 'string' ? error : String((error as { message?: string })?.message || '')
-  const transportFailure=isConnectionError(error) || /timed?\s*out|timeout|缓冲超时|缓冲停滞|音频准备超时|音源已更新|请联网|音频(?:加载|播放|流加载).*失败|音频无法播放|片段.*(?:变化|更新|中断|不完整)|\b(?:403|410)\b/i.test(message)
-  if (!transportFailure || recoveryAttempted || !state.current || state.current.source.provider !== 'bilibili') return false
-  recoveryAttempted = true
-  const issue = playbackIssue('audio-playback', error, '')
-  diagnosticTrace(state.current, state.queueSource).emit('recovery', 'started', { initialCode: issue.code })
+  if (state.live || liveSessionOf(state.current)) {
+    // Live has no source to re-resolve: the proxy route is reopened instead.
+    reconnectFailure = playbackIssue('audio-playback', error, '直播连接中断')
+    if (!reconnecting) {
+      reconnecting = true
+      clearHealthyTimer()
+    }
+    if (reconnect.start()) return true
+    if (reconnect.active()) return true
+    reconnecting = false
+    usePlayerStore.setState({ status: 'error', error: { ...reconnectFailure, message: reconnectExhaustedMessage } })
+    return true
+  }
+  const message = typeof error === 'string' ? error : String((error as { message?: string })?.message || '')
+  const transportFailure = isConnectionError(error) || /timed?\s*out|timeout|缓冲超时|缓冲停滞|音频准备超时|音源已更新|请联网|音频(?:加载|播放|流加载).*失败|音频无法播放|片段.*(?:变化|更新|中断|不完整)|\b(?:403|410)\b/i.test(message)
+  if (!transportFailure || !state.current || state.current.source.provider !== 'bilibili') return false
+  reconnectFailure = playbackIssue('audio-playback', error, '')
+  if (!reconnecting) {
+    reconnecting = true
+    diagnosticTrace(state.current, state.queueSource).emit('recovery', 'started', { initialCode: reconnectFailure.code })
+    clearHealthyTimer()
+  }
+  if (reconnect.start()) return true
+  // A retry of this interruption is already running; it owns the outcome.
+  if (reconnect.active()) return true
+  reconnecting = false
+  usePlayerStore.setState({ status: 'error', error: { ...(reconnectFailure ?? playbackIssue('audio-playback', null, '')), message: reconnectExhaustedMessage } })
+  return true
+}
+
+/** Live transport: no seek, no source resolution, only pause and resume. */
+async function toggleLive(status: PlaybackStatus, trackId: string) {
+  const pausing = status === 'playing' || status === 'buffering' || status === 'resolving'
+  if (isMobile) {
+    usePlayerStore.setState({ status: pausing ? 'paused' : 'playing' })
+    try {
+      await controlMobileAudio(pausing ? 'pause' : 'resume')
+    } catch (error) {
+      usePlayerStore.setState({ status: pausing ? 'playing' : 'paused', error: playbackIssue('audio-control', error, '无法控制直播播放，请重试') })
+    }
+    return
+  }
+  const element = playerAudio()
+  if (pausing) {
+    element.pause()
+    usePlayerStore.setState({ status: 'paused' })
+    return
+  }
+  try {
+    await element.play()
+    if (usePlayerStore.getState().current?.id === trackId) usePlayerStore.setState({ status: 'playing', error: null })
+  } catch (error) {
+    usePlayerStore.setState({ status: 'paused', error: playbackIssue('audio-control', error, '恢复直播播放失败') })
+  }
+}
+
+/** Manual retry: spend a fresh reconnection budget on the current song. */
+export function retryCurrentPlayback() {
+  const state = usePlayerStore.getState()
+  if (!state.current || accountResetting) return
+  if (!isMobile && desktopSleep.check()) return
+  reconnect.reset()
+  const live = state.live ?? liveSessionOf(state.current)
+  if (live) {
+    void state.playLive(live)
+    return
+  }
   const position = state.status === 'resolving' || initialPositionPending ? requestedStartAt :
     usablePlaybackPosition(state.progressSeconds, state.durationSeconds)
   void state.play(state.current, position, true)
-  return true
+}
+
+/** Stop the automatic retries and leave playback paused where it is. */
+export function stopAutomaticReconnect() {
+  const pending = reconnect.active()
+  reconnect.cancel()
+  reconnecting = false
+  clearHealthyTimer()
+  if (!pending) return
+  const state = usePlayerStore.getState()
+  if (state.status === 'resolving' || state.status === 'buffering') {
+    audio?.pause()
+    usePlayerStore.setState({ status: 'paused' })
+  }
 }
 
 export async function resolveSeasonEntry(entry: Track) {
@@ -247,10 +409,13 @@ export function resetPlayerForAccount() {
   initialPositionPending = false
   loadedCollectionRef = undefined
   nativeHistorySession = undefined
-  recoveryAttempted = false
+  reconnect.reset()
+  reconnecting = false
+  clearHealthyTimer()
+  reconnectFailure = undefined
   if (!isMobile) desktopSleep.cancel()
   if (audio) { audio.pause(); audio.removeAttribute('src'); audio.load() }
-  usePlayerStore.setState({ shuffleState:undefined, sleep: noSleep, current: null, queue: [],queueBase:[],queueOrigins:{}, queueSource: undefined, queueFeedback: undefined, queueOpen: false, queueReversed: false, status: 'paused', progressSeconds: 0, durationSeconds: 0, error: null })
+  usePlayerStore.setState({ shuffleState:undefined, sleep: noSleep, current: null, queue: [],queueBase:[],queueOrigins:{}, queueSource: undefined, queueFeedback: undefined, queueOpen: false, queueReversed: false, status: 'paused', progressSeconds: 0, durationSeconds: 0, error: null, reconnect: null, live: null })
   flushPlayerSnapshot()
   accountReset = (async () => {
     // Stop native playback immediately, even if saving the old position fails.
@@ -296,14 +461,18 @@ function bindAudioEvents(element:HTMLAudioElement) {
       trace.trace.emit('media-ready', 'succeeded')
     }
   })
-  on('playing', () => usePlayerStore.setState({ status: 'playing', error: null }))
+  on('playing', () => { usePlayerStore.setState({ status: 'playing', error: null }); reconnecting = false; confirmPlaybackHealthy() })
   on('pause', () => { if (usePlayerStore.getState().status !== 'resolving') usePlayerStore.setState({ status: 'paused' }) })
   on('timeupdate', () => { usePlayerStore.setState({ progressSeconds: audio?.currentTime || 0 }); if (!desktopSleep.check()) maybeUpgradeDesktop() })
   on('seeked', () => flushPosition(true))
   on('durationchange', () => { if (Number.isFinite(audio?.duration)) usePlayerStore.setState({ durationSeconds: audio?.duration || 0 }) })
-  on('ended', () => void usePlayerStore.getState().next(true))
+  on('ended', () => {
+    if (usePlayerStore.getState().live) { recoverPlayback('直播连接中断'); return }
+    void usePlayerStore.getState().next(true)
+  })
   on('error', () => {
     if (loadedTrackId !== usePlayerStore.getState().current?.id) return
+    if (usePlayerStore.getState().live) { recoverPlayback({ code: 'html_media:2', message: 'Network error' }); return }
     if (audio?.error?.code === 2 && recoverPlayback({ code: 'html_media:2', message: 'Network error' })) return
     const mediaCode = audio?.error?.code
     usePlayerStore.setState({ status: 'error', error: playbackIssue(mediaCode === 3 ? 'audio-decode' : 'audio-playback',
@@ -316,14 +485,19 @@ function playerAudio() {
 }
 
 export const usePlayerStore = create<PlayerState>()(persist((set, get) => ({
-  sleep: noSleep, current: inDesktopShell ? null : demoTracks[1], queue: inDesktopShell ? [] : demoTracks, status: 'paused', error: null, queueOpen: false, queueReversed: false, progressSeconds: 0, durationSeconds: inDesktopShell ? 0 : demoTracks[1].durationSeconds, volume: isMobile ? 1 : .7, rate: 1, resumeThresholdSeconds: 0, setResumeThreshold: value => set({ resumeThresholdSeconds: normalizeResumeThreshold(value) }), shuffled: false, repeatMode: 'off',
+  sleep: noSleep, current: inDesktopShell ? null : demoTracks[1], queue: inDesktopShell ? [] : demoTracks, status: 'paused', error: null, reconnect: null, live: null, queueOpen: false, queueReversed: false, progressSeconds: 0, durationSeconds: inDesktopShell ? 0 : demoTracks[1].durationSeconds, volume: isMobile ? 1 : .7, rate: 1, resumeThresholdSeconds: 0, setResumeThreshold: value => set({ resumeThresholdSeconds: normalizeResumeThreshold(value) }), shuffled: false, repeatMode: 'off',
   play: async (track, startAt, refreshing = false, checkpointAt, originPlayback = false, expired) => {
     track = withTrackTitle(track)
     if (accountResetting) return
     if (!isMobile && desktopSleep.check()) return
+    // A live item must never be resolved as an on-demand video.
+    const liveRoom = liveSessionOf(track)
+    if (liveRoom) { await get().playLive(liveRoom); return }
     const visibilityEpoch=accountEpoch(), sleepRevision = sleepPauseRevision
     if(!useContentVisibility.getState().session) await ensureVisibility()
     if (accountResetting || visibilityEpoch!==accountEpoch() || sleepRevision !== sleepPauseRevision) return
+    // Starting a song always ends a live session first.
+    if (!refreshing && get().live) await get().stopLive()
     const offlineRequest = playRequest
     if (useOfflinePlayback.getState().offline) {
       await waitForOfflineLibrary()
@@ -342,7 +516,11 @@ export const usePlayerStore = create<PlayerState>()(persist((set, get) => ({
     }
     unloadedDesktopSeek = undefined
     if (!refreshing && startAt === undefined && checkpointAt === undefined && track.id === previous.current?.id && loadedTrackId === track.id && previous.status !== 'error') { await ensurePlaying(); return }
-    if (!refreshing) { recoveryAttempted = false; controlScope.invalidate(); ++logicalPlaybackVersion }
+    if (!refreshing) {
+      // A new song (or an explicit retry) starts with a fresh reconnection budget.
+      reconnect.reset(); reconnecting = false; reconnectFailure = undefined; clearHealthyTimer()
+      controlScope.invalidate(); ++logicalPlaybackVersion
+    }
     const request = ++playRequest, qualityIntent = sourceSwitchRequest, seekRevision = desktopSeekRevision
     requestedStartAt = startAt
     pendingDesktopUpgrade = undefined
@@ -441,6 +619,7 @@ export const usePlayerStore = create<PlayerState>()(persist((set, get) => ({
       await element.play()
     } catch (error) {
       if (request !== playRequest) return
+      playFailureSerial += 1
       const issue = playbackIssue(stage, error, '暂时无法播放这首歌，请重试')
       if (recordingTrack) trace.emit('track-record', 'failed', { code: issue.code })
       if (isExpiredPlaybackSource(error)) {
@@ -479,6 +658,65 @@ export const usePlayerStore = create<PlayerState>()(persist((set, get) => ({
       }
       if (!recoverPlayback(error)) set({ status: 'error', error: issue })
     }
+  },
+  playLive: async (room) => {
+    if (accountResetting || !isMobile && desktopSleep.check()) return
+    const session: LiveSession = { roomId: room.roomId, uid: room.uid, uname: room.uname, title: room.title, cover: room.cover }
+    const track = liveTrack(session)
+    const request = ++playRequest
+    ++logicalPlaybackVersion
+    ++queueIntent
+    reconnect.reset()
+    reconnecting = false
+    reconnectFailure = undefined
+    clearHealthyTimer()
+    controlScope.invalidate()
+    loadedTrackId = null
+    initialPositionPending = false
+    playbackTrace = undefined
+    if (audio) { audio.pause(); audio.removeAttribute('src'); audio.load() }
+    if (isMobile) await controlMobileAudio('stop').catch(() => undefined)
+    set({
+      live: session, current: track, queue: [track], queueBase: [track], queueOrigins: { [track.id]: [''] },
+      queueSource: undefined, queueReversed: false, queueFeedback: undefined, status: 'resolving',
+      error: null, progressSeconds: 0, durationSeconds: 0,
+    })
+    try {
+      const { url } = await livePlayUrl(room.roomId, isMobile)
+      if (request !== playRequest || get().live?.roomId !== room.roomId) return
+      if (isMobile) {
+        loadedTrackId = track.id
+        await playMobileAudio(track, url, 0, get().volume, true, undefined, get().rate, false, undefined, undefined, 0)
+      } else {
+        const element = playerAudio()
+        element.src = url
+        element.playbackRate = get().rate
+        element.volume = outputVolume(get().volume, 0)
+        loadedTrackId = track.id
+        await element.play()
+      }
+      if (request === playRequest) set({ status: 'playing', error: null })
+    } catch (error) {
+      if (request !== playRequest) return
+      if (isMobile) await controlMobileAudio('stop').catch(() => undefined)
+      set({ status: 'error', error: playbackIssue('audio-source', error, '直播暂时无法播放，请稍后重试') })
+    }
+  },
+  stopLive: async () => {
+    if (!get().live) return
+    ++playRequest
+    ++queueIntent
+    reconnect.cancel()
+    reconnecting = false
+    clearHealthyTimer()
+    controlScope.invalidate()
+    loadedTrackId = null
+    if (audio) { audio.pause(); audio.removeAttribute('src'); audio.load() }
+    if (isMobile) await controlMobileAudio('stop').catch(() => undefined)
+    set({
+      live: null, current: null, queue: [], queueBase: [], queueOrigins: {}, queueSource: undefined,
+      status: 'paused', progressSeconds: 0, durationSeconds: 0, error: null, reconnect: null,
+    })
   },
   playFromList: async (tracks, trackId, queueSource, startAt, resumeCheckpoint = false) => {
     if (accountResetting) return
@@ -558,6 +796,10 @@ export const usePlayerStore = create<PlayerState>()(persist((set, get) => ({
   toggle: async () => {
     if (!isMobile && desktopSleep.check()) return
     const { current, status } = get(); if (!current) return
+    // An explicit tap owns the transport again: stop waiting on a retry timer.
+    if (status !== 'error') stopAutomaticReconnect()
+    // A live stream has no seek position; it only pauses and resumes.
+    if (get().live || liveSessionOf(current)) { await toggleLive(status, current.id); return }
     if (!isMobile && (status === 'paused' || status === 'error')) desktopSleep.dismiss()
     const valid = controlScope.begin('transport')
     const failed = (error: unknown) => { if (valid()) set({ error: playbackIssue('audio-control', error, '无法控制播放，请重试') }) }
@@ -617,6 +859,7 @@ export const usePlayerStore = create<PlayerState>()(persist((set, get) => ({
   toggleQueue: () => set(({ queueOpen }) => ({ queueOpen: !queueOpen })),
   next: async (fromEnded = false) => {
     if (accountResetting) return
+    if (get().live || liveSessionOf(get().current)) return
     if (!isMobile && (desktopSleep.check() || fromEnded && get().sleep.expired)) return
     if (isMobile && nativeAutonomousQueue && !fromEnded) { await nativeTransport('next'); return }
     const { current, queue, shuffled, repeatMode } = get()
@@ -632,6 +875,7 @@ export const usePlayerStore = create<PlayerState>()(persist((set, get) => ({
   },
   previous: async () => {
     if (accountResetting) return
+    if (get().live || liveSessionOf(get().current)) return
     if (isMobile && nativeAutonomousQueue) { await nativeTransport('previous'); return }
     const { current, queue, progressSeconds, shuffled } = get()
     if (progressSeconds > 4 && (isMobile || !queue.length)) { get().seek(0); return }
@@ -643,6 +887,8 @@ export const usePlayerStore = create<PlayerState>()(persist((set, get) => ({
     if (track) await get().play(track,undefined,false,undefined,true)
   },
   seek: (seconds) => {
+    // A live stream has no timeline to move along.
+    if (get().live || liveSessionOf(get().current)) return
     const valid = controlScope.begin('seek')
     const state = get()
     desktopSeekRevision += 1
@@ -686,12 +932,15 @@ export const usePlayerStore = create<PlayerState>()(persist((set, get) => ({
     const saved = persisted as Partial<PlayerState> & { autoResume?: boolean;queueOrder?:string[];hiddenQueueTracks?:Track[] }
     shuffleDeck = new ShuffleDeck(Math.random, saved.shuffleState)
     const normalize = (track: Track) => withTrackTitle({ ...track, coverUrl: track.coverUrl?.replace(/^http:\/\//, 'https://') })
-    const retiredCurrent = saved.current?.id.startsWith('local:')
+    // Live rooms are runtime-only: a restored live row cannot be resumed later.
+    const isLive = (track: Track) => track.source.bvid.startsWith('live:')
+    const retiredCurrent = saved.current?.id.startsWith('local:') || Boolean(saved.current && isLive(saved.current))
     const { autoResume: legacyAutoResume, queueOrder,hiddenQueueTracks,...restored } = saved
-    const queue=Array.isArray(saved.queue)?saved.queue.filter(track=>!track.id.startsWith('local:')).map(normalize):initial.queue
-    const queueBase=Array.isArray(saved.queueBase)?saved.queueBase.filter(track=>!track.id.startsWith('local:')).map(normalize):unpackQueueBase(queue,queueOrder,hiddenQueueTracks?.map(normalize))
+    const queue=Array.isArray(saved.queue)?saved.queue.filter(track=>!track.id.startsWith('local:') && !isLive(track)).map(normalize):initial.queue
+    const queueBase=Array.isArray(saved.queueBase)?saved.queueBase.filter(track=>!track.id.startsWith('local:') && !isLive(track)).map(normalize):unpackQueueBase(queue,queueOrder,hiddenQueueTracks?.map(normalize))
     return {
       ...initial, ...restored,
+      live: null,
       rate: playbackRates.find(option => option === saved.rate) ?? initial.rate,
       resumeThresholdSeconds: saved.resumeThresholdSeconds !== undefined ? normalizeResumeThreshold(saved.resumeThresholdSeconds) : legacyAutoResume === false ? null : initial.resumeThresholdSeconds,
       repeatMode: saved.shuffled ? 'all' : saved.repeatMode || initial.repeatMode,
@@ -714,6 +963,7 @@ const desktopSleep = createDesktopSleepTimer(
     ++sleepPauseRevision
     ++playRequest
     pendingDesktopUpgrade = undefined
+    stopAutomaticReconnect()
     const state = usePlayerStore.getState()
     if (state.status === 'resolving' || initialPositionPending) {
       loadedTrackId = null
@@ -730,6 +980,13 @@ const desktopSleep = createDesktopSleepTimer(
 if (!isMobile) {
   window.addEventListener('focus', () => desktopSleep.check())
   if (typeof document !== 'undefined') document.addEventListener('visibilitychange', () => desktopSleep.check())
+}
+// Network back: skip the rest of the backoff instead of making the listener
+// wait out a timer that no longer reflects reality.
+if (typeof window !== 'undefined') {
+  window.addEventListener('online', () => {
+    if (reconnect.active()) reconnect.hurry()
+  })
 }
 export async function controlDesktopSleep(action: 'sleepStart' | 'sleepCancel' | 'sleepDismiss' | 'sleepRepeat', seconds = 0) {
   if (action === 'sleepCancel') desktopSleep.cancel()
@@ -765,12 +1022,12 @@ usePlayerStore.subscribe((state, previous) => {
     if (state.error && state.error !== previous.error) {
       state.error.diagnostic = { ...trace.context, operation: trace.operation }
       trace.emit(playbackDiagnosticStep(state.error), 'failed', { code: state.error.code, initialCode: state.error.initialCode })
-      if (recoveryAttempted) trace.emit('recovery', 'failed', { code: state.error.code, initialCode: state.error.initialCode })
+      if (reconnecting) trace.emit('recovery', 'failed', { code: state.error.code, initialCode: state.error.initialCode })
     } else if (state.status === 'buffering' && previous.status === 'playing') {
       trace.emit('buffer', 'started')
     } else if (state.status === 'playing' && previous.status !== 'playing') {
       trace.emit(previous.status === 'buffering' ? 'buffer' : 'start', 'succeeded')
-      if (recoveryAttempted && previous.status !== 'paused') trace.emit('recovery', 'succeeded')
+      if (reconnecting && previous.status !== 'paused') trace.emit('recovery', 'succeeded')
     }
   }
   if (isMobile) return
@@ -780,6 +1037,32 @@ usePlayerStore.subscribe((state, previous) => {
 })
 
 function uniqueTracks(tracks: Track[]) { return [...new Map(tracks.map((track) => [track.id, track])).values()] }
+
+/** A live room shown in the player; never persisted and never queued for real. */
+function liveTrack(session: LiveSession): Track {
+  return {
+    id: `live:${session.roomId}`,
+    source: { provider: 'bilibili', bvid: `live:${session.roomId}`, cid: 0, page: 1 },
+    title: session.title || session.uname,
+    artist: session.uname,
+    coverUrl: session.cover,
+    durationSeconds: 0,
+    liked: false,
+  }
+}
+
+/**
+ * Recover the live room from the track itself. The native player can report a
+ * restored live item after the in-memory session was cleared, and such a track
+ * must never be resolved as an on-demand video.
+ */
+function liveSessionOf(track: Track | null): LiveSession | null {
+  const bvid = track?.source.bvid
+  if (!bvid?.startsWith('live:')) return null
+  const roomId = Number(bvid.slice('live:'.length))
+  if (!Number.isInteger(roomId) || roomId <= 0) return null
+  return { roomId, uid: 0, uname: track?.artist ?? '', title: track?.title ?? '', cover: track?.coverUrl }
+}
 
 
 async function nativeTransport(action:'next'|'previous') {
@@ -835,7 +1118,10 @@ function onNativeState(state: Awaited<ReturnType<typeof snapshotMobileAudio>> & 
     if (current.current && (current.status !== 'resolving' || loadedTrackId === current.current.id) && current.queue.some(track => track.id === state.id)) {
       ++queueIntent
       controlScope.invalidate()
-      recoveryAttempted = false
+      reconnect.reset()
+      reconnecting = false
+      reconnectFailure = undefined
+      clearHealthyTimer()
       const queued = current.queue.find(item => item.id === state.id)
       const track = withTrackTitle({ ...state.track, ...(queued?.titleOverridden ? queued : {}), importedEntry: queued?.importedEntry })
       requestedStartAt = undefined
@@ -851,12 +1137,14 @@ function onNativeState(state: Awaited<ReturnType<typeof snapshotMobileAudio>> & 
     return
   }
   if (nativeAutonomousQueue && ['next','previous','ended'].includes(state.action ?? '')) return
+  if (state.action === 'ended' && usePlayerStore.getState().live) { recoverPlayback('直播连接中断'); return }
   if (state.action === 'next') { void usePlayerStore.getState().next(); return }
   if (state.action === 'previous') { void usePlayerStore.getState().previous(); return }
   if (state.action === 'ended' && state.autonomousQueue) return
   if (state.action === 'ended') { void usePlayerStore.getState().next(true); return }
   if (!state.id) {
     const player = usePlayerStore.getState()
+    if (player.live) { recoverPlayback('直播连接中断'); return }
     if (isAndroid && state.stopped && player.current && loadedTrackId === player.current.id && !initialPositionPending && player.status !== 'error') {
       androidDetachedPosition = { request: playRequest, trackId: player.current.id, seconds: player.progressSeconds }
     }
@@ -870,7 +1158,7 @@ function onNativeState(state: Awaited<ReturnType<typeof snapshotMobileAudio>> & 
   if (state.diagnosticId && playbackTrace?.trace.operation !== state.diagnosticId && (!state.stopped || state.status === 'error')) {
     playbackTrace = { id: current.id, trace: startDiagnosticTrace('playback', trackDiagnosticDetails(current, usePlayerStore.getState().queueSource), state.diagnosticId), firstData: false }
   }
-  if (state.status === 'playing') initialPositionPending = false
+  if (state.status === 'playing') { initialPositionPending = false; reconnecting = false; confirmPlaybackHealthy() }
   if (state.status === 'paused' && usePlayerStore.getState().status === 'resolving') ++playRequest
   loadedTrackId = state.stopped ? null : state.id
   if (isAndroid && loadedTrackId) androidDetachedPosition = undefined

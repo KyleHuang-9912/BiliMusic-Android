@@ -85,6 +85,26 @@ npm run tauri -- android build --apk --target aarch64
 
 原生 Gradle 工程由 Tauri CLI 在 `src-tauri/gen/android` 生成，不提交含本机路径的生成物；`scripts/android-prepare.mjs` 补齐网络配置与图标。修改原生播放器请编辑 `native/android-player`。
 
+### Windows 本机构建（无开发者模式）
+
+`tauri android build` 会用符号链接把原生库和前端资源放进生成的工程，Windows 未开启开发者模式时会拒绝创建链接。此时可改为复制资源后直接调用 Gradle：
+
+```sh
+# 1. 按 Android 目标生成前端（target chrome105 + WebView 预检）
+TAURI_ENV_PLATFORM=android BILIMUSIC_BUILD_NUMBER=2 npm run build
+# 2. 先用 cargo 构建 ARM64 库（Tauri 会设置 NDK 的 linker；也可由 tauri android build 的首步完成）
+cargo build --package bilimusic-desktop --manifest-path src-tauri/Cargo.toml \
+  --target aarch64-linux-android --features "tauri/custom-protocol tauri/custom-protocol" --lib --release
+# 3. 复制前端资源与原生库，并把 Gradle 的 Rust 任务换成复用预编译库的版本
+node scripts/android-prepare.mjs
+node scripts/android-prepare-assets.mjs
+# 4. 直接构建
+cd src-tauri/gen/android
+gradle assembleUniversalRelease -PabiList=arm64-v8a -ParchList=arm64 -PtargetList=aarch64
+```
+
+生成的 `app-universal-release-unsigned.apk` 需要用 `apksigner` 签名后才能安装：`apksigner sign --ks <keystore> --ks-key-alias <alias> --out <signed.apk> <unsigned.apk>`。签名密钥必须与已安装版本一致，否则需要先卸载旧版（会清除应用数据）。
+
 ## 下载目录
 
 设置 → 音乐资料 → 已下载音乐，展开后可选择保存文件夹。下载歌曲的底部面板也提供同一入口，选择会保存在本机，不参与云同步。取消选择不改变原目录；目录授权失效时需重新选择，不会悄悄改存其他位置。Android 11 及以上限制授权“下载”根目录，可在其中创建并选择子文件夹，或使用默认公共下载目录。
